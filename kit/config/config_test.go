@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -47,5 +49,36 @@ func TestDevAndDefaults(t *testing.T) {
 	}
 	if FromMap(nil).Dev() || FromMap(map[string]string{"APP_ENV": "prod-typo"}).Dev() {
 		t.Fatal("unset or unknown APP_ENV must be production")
+	}
+}
+
+func TestValuesFromFiles(t *testing.T) {
+	dir := t.TempDir()
+	secretFile := filepath.Join(dir, "jwt")
+	if err := os.WriteFile(secretFile, []byte("0123456789abcdef0123456789abcdef-from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := FromMap(map[string]string{"APP_ENV": "production", "JWT_SECRET_FILE": secretFile, "PORT_FILE": secretFile})
+	if got := e.Secret("JWT_SECRET"); got != "0123456789abcdef0123456789abcdef-from-file" {
+		t.Fatalf("Secret = %q (trailing newline must be dropped)", got)
+	}
+	if err := e.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	both := FromMap(map[string]string{"APP_ENV": "test", "X": "env", "X_FILE": secretFile})
+	if v := both.String("X", "def"); v != "def" {
+		t.Fatalf("String with both set = %q, want the default", v)
+	}
+	if err := both.Err(); err == nil || !strings.Contains(err.Error(), "set X or X_FILE, not both") {
+		t.Fatalf("err = %v", err)
+	}
+
+	missing := FromMap(map[string]string{"APP_ENV": "test", "Y_FILE": filepath.Join(dir, "absent")})
+	missing.String("Y", "")
+	missing.String("Y", "") // read once: one error, not two
+	err := missing.Err()
+	if err == nil || strings.Count(err.Error(), "Y_FILE") != 1 {
+		t.Fatalf("err = %v, want one Y_FILE error", err)
 	}
 }
