@@ -21,6 +21,17 @@ jobs:
     name: Gate
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Store contract tests run against a real MongoDB here (TEST_MONGO_URI);
+    # locally they use the in-memory double only.
+    services:
+      mongo:
+        image: mongo:7
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping: 1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_MONGO_URI: mongodb://localhost:27017
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
