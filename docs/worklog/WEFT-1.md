@@ -7,6 +7,10 @@
 - .github/workflows/ci.yml: MongoDB service + TEST_MONGO_URI in the gate job, so the store contract
   test exercises the real MongoStore.
 - docs/ports/saas-chat.md: size, contract, intentional changes, migration notes.
+- ports/saas-chat/staging/: overlay + script that runs saas-core's staging stack and e2e suite with
+  the original chat-service and with the port, and diffs the results.
+- Fix: an invalid user token is 403 on POST /chat/tickets and 401 on GET /chat/tickets/mine, as the
+  original answers (it was 403 on both). Regression test `TestTicketBadTokenStatus`.
 
 ## Decisions
 - The port lives in this repo under `ports/` until kit v0.1.0 is released; saas-core can then take it.
@@ -22,4 +26,5 @@
 
 ## Not verified
 - MongoStore against a real MongoDB: not available on the build machine; CI runs it.
-- The service against the real saas-core auth/user/notification services: fakes only.
+- The service against the real saas-core stack: the staging script is written and checked with
+  `bash -n` only. Docker is not available on the build machine, so it has not been run.

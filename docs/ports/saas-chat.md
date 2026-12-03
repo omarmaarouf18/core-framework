@@ -67,6 +67,28 @@ revocation (`kit/auth/jwt`), internal-token checks (`kit/auth`), security events
 - Store contract test: the same assertions run on the in-memory store and on MongoDB (CI).
 - The kit change it needed (`ws.Options.Subprotocols`) is additive and tested in `kit/ws`.
 
+## Staging test against the real saas-core stack
+
+`ports/saas-chat/staging/` runs saas-core's staging stack (gateway, auth, user, notification,
+reviewer console, Mongo, Redis, Caddy, mTLS between every service) and its full e2e suite twice:
+with the original chat-service, then with this port swapped in under the same hostname and port.
+It prints the tests whose result changed, so failures the original also has are not blamed on
+the port.
+
+```sh
+# on a machine with Docker (Compose >= 2.24.4) and Go; saas-core at ~/Projects/saas-core/core
+bash ports/saas-chat/staging/run.sh                 # baseline + weft, then the diff
+E2E_RUN='Chat|Ticket|CUJ_F|Security' bash ports/saas-chat/staging/run.sh weft
+KEEP_UP=1 bash ports/saas-chat/staging/run.sh weft  # leave the stack up to poke at
+```
+
+Results, the raw `go test -json` output and the chat-service logs land in `./staging-results/`.
+The overlay keeps the database (`MONGO_DATABASE` = the old `MONGO_INITDB_DATABASE`) and uses a
+new attachments volume.
+
+Contract details found while preparing it, now pinned by `TestTicketBadTokenStatus`: an invalid
+user token is 403 on `POST /chat/tickets` and 401 on `GET /chat/tickets/mine`, as in the original.
+
 ## Verdict
 
 The framework carried a real service without a workaround. The one missing capability (WebSocket
