@@ -71,14 +71,14 @@ func (b *Redis) dlq(topic string) string    { return b.prefix + topic + ":dlq" }
 
 // Publish implements Bus.
 func (b *Redis) Publish(ctx context.Context, topic string, data []byte, opts ...PublishOption) (string, error) {
-	if err := validName("topic", topic); err != nil {
+	if err := ValidateName("topic", topic); err != nil {
 		return "", err
 	}
-	var po publishOptions
+	var po PublishConfig
 	for _, o := range opts {
 		o(&po)
 	}
-	hdr, err := json.Marshal(injectHeaders(ctx, po.headers))
+	hdr, err := json.Marshal(InjectTrace(ctx, po.Headers))
 	if err != nil {
 		return "", fmt.Errorf("bus: headers: %w", err)
 	}
@@ -86,7 +86,7 @@ func (b *Redis) Publish(ctx context.Context, topic string, data []byte, opts ...
 		Stream: b.stream(topic),
 		MaxLen: b.maxLen,
 		Approx: true,
-		Values: map[string]any{"d": data, "k": po.key, "h": string(hdr), "t": strconv.FormatInt(time.Now().UnixMilli(), 10)},
+		Values: map[string]any{"d": data, "k": po.Key, "h": string(hdr), "t": strconv.FormatInt(time.Now().UnixMilli(), 10)},
 	}).Result()
 	if err != nil {
 		return "", fmt.Errorf("bus: publish %s: %w", topic, err)
@@ -96,18 +96,18 @@ func (b *Redis) Publish(ctx context.Context, topic string, data []byte, opts ...
 
 // Subscribe implements Bus.
 func (b *Redis) Subscribe(ctx context.Context, topic, group string, h Handler, opts ...SubscribeOption) error {
-	if err := validName("topic", topic); err != nil {
+	if err := ValidateName("topic", topic); err != nil {
 		return err
 	}
-	if err := validName("group", group); err != nil {
+	if err := ValidateName("group", group); err != nil {
 		return err
 	}
-	so := defaultSubscribeOptions()
+	so := DefaultSubscribeConfig()
 	for _, o := range opts {
 		o(&so)
 	}
 	start := "$"
-	if so.fromStart {
+	if so.FromStart {
 		start = "0"
 	}
 	if err := b.rdb.XGroupCreateMkStream(ctx, b.stream(topic), group, start).Err(); err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
@@ -123,7 +123,7 @@ func (b *Redis) Subscribe(ctx context.Context, topic, group string, h Handler, o
 	b.cancel = append(b.cancel, cancel)
 	b.mu.Unlock()
 
-	sub := &redisSub{b: b, topic: topic, group: group, h: h, o: so, sem: make(chan struct{}, so.concurrency)}
+	sub := &redisSub{b: b, topic: topic, group: group, h: h, o: so, sem: make(chan struct{}, so.Concurrency)}
 	b.wg.Add(2)
 	go func() { defer b.wg.Done(); sub.readLoop(cctx) }()
 	go func() { defer b.wg.Done(); sub.claimLoop(cctx) }()
@@ -169,7 +169,7 @@ type redisSub struct {
 	topic string
 	group string
 	h     Handler
-	o     subscribeOptions
+	o     SubscribeConfig
 	sem   chan struct{}
 	wg    sync.WaitGroup
 }
@@ -182,8 +182,8 @@ func (s *redisSub) readLoop(ctx context.Context) {
 			Group:    s.group,
 			Consumer: s.b.consumer,
 			Streams:  []string{stream, ">"},
-			Count:    int64(s.o.concurrency),
-			Block:    s.o.block,
+			Count:    int64(s.o.Concurrency),
+			Block:    s.o.Block,
 		}).Result()
 		if err != nil {
 			if errors.Is(err, redis.Nil) || ctx.Err() != nil {
@@ -209,7 +209,7 @@ func (s *redisSub) readLoop(ctx context.Context) {
 // claimLoop takes over messages that stayed pending longer than claimIdle:
 // failed attempts (left unacknowledged) and messages of crashed instances.
 func (s *redisSub) claimLoop(ctx context.Context) {
-	tick := s.o.claimIdle / 2
+	tick := s.o.ClaimIdle / 2
 	if tick < 50*time.Millisecond {
 		tick = 50 * time.Millisecond
 	}
@@ -226,7 +226,7 @@ func (s *redisSub) claimLoop(ctx context.Context) {
 		for ctx.Err() == nil {
 			msgs, next, err := s.b.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
 				Stream: stream, Group: s.group, Consumer: s.b.consumer,
-				MinIdle: s.o.claimIdle, Start: start, Count: 50,
+				MinIdle: s.o.ClaimIdle, Start: start, Count: 50,
 			}).Result()
 			if err != nil {
 				if ctx.Err() == nil && !errors.Is(err, redis.Nil) {
@@ -236,7 +236,7 @@ func (s *redisSub) claimLoop(ctx context.Context) {
 			}
 			for _, e := range msgs {
 				attempt := s.deliveries(ctx, e.ID)
-				if attempt > s.o.maxDeliveries {
+				if attempt > s.o.MaxDeliveries {
 					s.deadLetter(ctx, e, attempt-1, "max deliveries exceeded")
 					continue
 				}
@@ -284,7 +284,7 @@ func (s *redisSub) dispatch(ctx context.Context, e redis.XMessage, attempt int) 
 			}
 		case IsPermanent(err):
 			s.deadLetter(actx, e, attempt, err.Error())
-		case attempt >= s.o.maxDeliveries:
+		case attempt >= s.o.MaxDeliveries:
 			s.deadLetter(actx, e, attempt, err.Error())
 		default:
 			s.b.log.Warn("bus: handler failed, will retry", slog.String("topic", s.topic), slog.String("group", s.group),
@@ -299,7 +299,7 @@ func (s *redisSub) call(ctx context.Context, m Message) (err error) {
 			err = fmt.Errorf("bus: handler panic: %v", r)
 		}
 	}()
-	hctx, cancel := context.WithTimeout(extractContext(ctx, m.Headers), s.o.handlerTO)
+	hctx, cancel := context.WithTimeout(ExtractTrace(ctx, m.Headers), s.o.HandlerTimeout)
 	defer cancel()
 	return s.h(hctx, m)
 }

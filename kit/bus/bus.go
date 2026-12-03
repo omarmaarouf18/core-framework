@@ -8,8 +8,9 @@
 // topic's dead-letter stream. Delivery is therefore at least once: handlers
 // must be idempotent (use Message.ID or a business key to deduplicate).
 //
-// Two implementations share these semantics: Redis Streams (production) and
-// an in-process bus (dev and tests).
+// The core ships an in-process bus (dev, tests, one instance). Drivers
+// provide durable ones (drivers/redis: Redis Streams). Every implementation
+// passes bustest.Run, which pins the semantics above.
 package bus
 
 import (
@@ -61,48 +62,71 @@ type DeadLetter struct {
 }
 
 // PublishOption configures one Publish call.
-type PublishOption func(*publishOptions)
+type PublishOption func(*PublishConfig)
 
-type publishOptions struct {
-	key     string
-	headers map[string]string
+// PublishConfig is the decoded form of PublishOptions. Bus implementations
+// read it with PublishSettings; services never need it.
+type PublishConfig struct {
+	Key     string            // business key (WithKey)
+	Headers map[string]string // extra headers (WithHeader)
+}
+
+// PublishSettings applies opts (driver API).
+func PublishSettings(opts ...PublishOption) PublishConfig {
+	var c PublishConfig
+	for _, fn := range opts {
+		fn(&c)
+	}
+	return c
 }
 
 // WithKey sets a business key (for example an order id) for deduplication
 // and logging.
-func WithKey(k string) PublishOption { return func(o *publishOptions) { o.key = k } }
+func WithKey(k string) PublishOption { return func(o *PublishConfig) { o.Key = k } }
 
 // WithHeader adds one header to the message.
 func WithHeader(k, v string) PublishOption {
-	return func(o *publishOptions) {
-		if o.headers == nil {
-			o.headers = map[string]string{}
+	return func(o *PublishConfig) {
+		if o.Headers == nil {
+			o.Headers = map[string]string{}
 		}
-		o.headers[k] = v
+		o.Headers[k] = v
 	}
 }
 
 // SubscribeOption configures one subscription.
-type SubscribeOption func(*subscribeOptions)
+type SubscribeOption func(*SubscribeConfig)
 
-type subscribeOptions struct {
-	concurrency   int
-	maxDeliveries int
-	claimIdle     time.Duration
-	block         time.Duration
-	fromStart     bool
-	handlerTO     time.Duration
+// SubscribeConfig is the decoded form of SubscribeOptions, with defaults
+// applied. Bus implementations read it with SubscribeSettings.
+type SubscribeConfig struct {
+	Concurrency    int           // parallel handlers per instance (default 1)
+	MaxDeliveries  int           // attempts before dead-lettering (default 5)
+	ClaimIdle      time.Duration // redelivery delay for failed or abandoned messages (default 30s)
+	Block          time.Duration // longest poll for drivers that poll (default 2s)
+	FromStart      bool          // a new group starts at the oldest retained message
+	HandlerTimeout time.Duration // bound on one handler call (default 1m)
 }
 
-func defaultSubscribeOptions() subscribeOptions {
-	return subscribeOptions{concurrency: 1, maxDeliveries: 5, claimIdle: 30 * time.Second, block: 2 * time.Second, handlerTO: time.Minute}
+// DefaultSubscribeConfig is the configuration without options.
+func DefaultSubscribeConfig() SubscribeConfig {
+	return SubscribeConfig{Concurrency: 1, MaxDeliveries: 5, ClaimIdle: 30 * time.Second, Block: 2 * time.Second, HandlerTimeout: time.Minute}
+}
+
+// SubscribeSettings applies opts over the defaults (driver API).
+func SubscribeSettings(opts ...SubscribeOption) SubscribeConfig {
+	c := DefaultSubscribeConfig()
+	for _, fn := range opts {
+		fn(&c)
+	}
+	return c
 }
 
 // Concurrency sets how many handlers run in parallel in this instance (default 1).
 func Concurrency(n int) SubscribeOption {
-	return func(o *subscribeOptions) {
+	return func(o *SubscribeConfig) {
 		if n > 0 {
-			o.concurrency = n
+			o.Concurrency = n
 		}
 	}
 }
@@ -110,9 +134,9 @@ func Concurrency(n int) SubscribeOption {
 // MaxDeliveries sets how many attempts a message gets before it is
 // dead-lettered (default 5).
 func MaxDeliveries(n int) SubscribeOption {
-	return func(o *subscribeOptions) {
+	return func(o *SubscribeConfig) {
 		if n > 0 {
-			o.maxDeliveries = n
+			o.MaxDeliveries = n
 		}
 	}
 }
@@ -121,25 +145,25 @@ func MaxDeliveries(n int) SubscribeOption {
 // redelivered (default 30s). It also bounds how long a crashed instance's
 // messages stay stuck.
 func ClaimIdle(d time.Duration) SubscribeOption {
-	return func(o *subscribeOptions) {
+	return func(o *SubscribeConfig) {
 		if d > 0 {
-			o.claimIdle = d
+			o.ClaimIdle = d
 		}
 	}
 }
 
 // HandlerTimeout bounds one handler call (default 1m).
 func HandlerTimeout(d time.Duration) SubscribeOption {
-	return func(o *subscribeOptions) {
+	return func(o *SubscribeConfig) {
 		if d > 0 {
-			o.handlerTO = d
+			o.HandlerTimeout = d
 		}
 	}
 }
 
 // FromStart makes a new group start at the oldest retained message instead
 // of only receiving messages published after it was created.
-func FromStart() SubscribeOption { return func(o *subscribeOptions) { o.fromStart = true } }
+func FromStart() SubscribeOption { return func(o *SubscribeConfig) { o.FromStart = true } }
 
 type permanentError struct{ err error }
 
@@ -191,7 +215,10 @@ func propagator() propagation.TextMapPropagator {
 	return p
 }
 
-func injectHeaders(ctx context.Context, h map[string]string) map[string]string {
+// InjectTrace adds the trace context of ctx to message headers h (allocating
+// h when nil) so the consumer continues the producer's trace. Drivers call
+// it in Publish.
+func InjectTrace(ctx context.Context, h map[string]string) map[string]string {
 	if h == nil {
 		h = map[string]string{}
 	}
@@ -199,14 +226,19 @@ func injectHeaders(ctx context.Context, h map[string]string) map[string]string {
 	return h
 }
 
-func extractContext(ctx context.Context, h map[string]string) context.Context {
+// ExtractTrace returns ctx carrying the trace context found in message
+// headers h. Drivers call it before running a handler.
+func ExtractTrace(ctx context.Context, h map[string]string) context.Context {
 	if len(h) == 0 {
 		return ctx
 	}
 	return propagator().Extract(ctx, propagation.MapCarrier(h))
 }
 
-func validName(kind, s string) error {
+// ValidateName checks a topic or group name ("topic", "group" as kind):
+// non-empty, letters, digits and . - _ : only. Every driver enforces the
+// same rule so a name valid on one backend is valid on all.
+func ValidateName(kind, s string) error {
 	if s == "" {
 		return fmt.Errorf("bus: %s is required", kind)
 	}
