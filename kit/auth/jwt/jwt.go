@@ -71,8 +71,11 @@ type Subject struct {
 
 // Options configures a Manager.
 type Options struct {
-	// Secret is the HMAC key (required; strength is checked by config.Env.Secret).
-	Secret string
+	// Keys signs and verifies (required): NewSigningKeys for the issuer,
+	// NewPublicKeys or NewRemoteKeys for services that only verify,
+	// SharedSecret for legacy HS256. KeysFromEnv picks one from the
+	// environment.
+	Keys Keys
 	// Store holds the revocation markers. Required unless Dev is set; every
 	// service verifying tokens must share it.
 	Store kv.Store
@@ -94,7 +97,7 @@ type Options struct {
 
 // Manager issues, verifies and revokes tokens.
 type Manager struct {
-	secret  []byte
+	keys    Keys
 	store   kv.Store
 	events  pubsub.Publisher
 	ttl     time.Duration
@@ -108,8 +111,8 @@ type Manager struct {
 
 // New validates o and builds a Manager.
 func New(o Options) (*Manager, error) {
-	if o.Secret == "" {
-		return nil, errors.New("jwt: secret is required")
+	if o.Keys == nil {
+		return nil, errors.New("jwt: keys are required")
 	}
 	if o.Store == nil && !o.Dev {
 		return nil, fmt.Errorf("%w (required outside dev)", ErrNoStore)
@@ -130,7 +133,7 @@ func New(o Options) (*Manager, error) {
 		lg = slog.Default()
 	}
 	return &Manager{
-		secret: []byte(o.Secret), store: o.Store, events: o.Events, ttl: ttl, issuer: o.Issuer, dev: o.Dev,
+		keys: o.Keys, store: o.Store, events: o.Events, ttl: ttl, issuer: o.Issuer, dev: o.Dev,
 		channel: ch, log: lg, health: newBlipTracker(), now: time.Now,
 	}, nil
 }
@@ -159,26 +162,36 @@ func (m *Manager) Issue(s Subject) (string, error) {
 			ID:        jti,
 		},
 	}
-	return gojwt.NewWithClaims(gojwt.SigningMethodHS256, c).SignedString(m.secret)
+	kid, method, key, ok := m.keys.signer()
+	if !ok {
+		return "", ErrCannotSign
+	}
+	t := gojwt.NewWithClaims(method, c)
+	if kid != "" {
+		t.Header["kid"] = kid
+	}
+	return t.SignedString(key)
 }
 
-// Verify checks signature, algorithm (HS256 only), issuer and revocation.
+// Verify checks signature, algorithm (pinned to the key set's), key id,
+// issuer and revocation.
 // An expired but otherwise valid token returns its claims together with
 // ErrExpiredToken so a refresh endpoint can act on it; every other failure
 // returns nil claims.
 func (m *Manager) Verify(ctx context.Context, token string) (*Claims, error) {
-	opts := []gojwt.ParserOption{gojwt.WithValidMethods([]string{gojwt.SigningMethodHS256.Alg()}), gojwt.WithTimeFunc(m.now)}
+	opts := []gojwt.ParserOption{gojwt.WithValidMethods(m.keys.algorithms()), gojwt.WithTimeFunc(m.now)}
 	if m.issuer != "" {
 		opts = append(opts, gojwt.WithIssuer(m.issuer))
 	}
 	parsed, err := gojwt.ParseWithClaims(token, &Claims{}, func(t *gojwt.Token) (any, error) {
-		if _, ok := t.Method.(*gojwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method %v", t.Header["alg"])
-		}
-		return m.secret, nil
+		kid, _ := t.Header["kid"].(string)
+		return m.keys.verifyKey(ctx, t.Method.Alg(), kid)
 	}, opts...)
 	expired := false
 	if err != nil {
+		if errors.Is(err, ErrKeysUnavailable) {
+			return nil, err // fail closed, reported as unavailable (503), not as a bad token
+		}
 		if !errors.Is(err, gojwt.ErrTokenExpired) {
 			return nil, ErrInvalidToken
 		}

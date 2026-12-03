@@ -49,7 +49,7 @@ func TestInternalOnly(t *testing.T) {
 }
 
 func TestRequireUser(t *testing.T) {
-	m, err := jwt.New(jwt.Options{Secret: "0123456789abcdef0123456789abcdef", Dev: true})
+	m, err := jwt.New(jwt.Options{Keys: jwt.SharedSecret("0123456789abcdef0123456789abcdef"), Dev: true})
 	if err != nil {
 		t.Fatal(err)
 	}

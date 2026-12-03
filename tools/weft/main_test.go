@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,5 +36,36 @@ func TestNewService(t *testing.T) {
 		if err := run([]string{"new", "service", bad}, root, &out); err == nil {
 			t.Errorf("%q must be refused", bad)
 		}
+	}
+}
+
+func TestKeysAndSecret(t *testing.T) {
+	var out bytes.Buffer
+	if err := run([]string{"keys", "k1"}, ".", &out); err != nil {
+		t.Fatal(err)
+	}
+	var seedB64, pubB64 string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if v, ok := strings.CutPrefix(line, "JWT_SIGNING_KEYS=k1:"); ok {
+			seedB64 = v
+		}
+		if v, ok := strings.CutPrefix(line, "JWT_PUBLIC_KEYS=k1:"); ok {
+			pubB64 = v
+		}
+	}
+	seed, err1 := base64.StdEncoding.DecodeString(seedB64)
+	pub, err2 := base64.StdEncoding.DecodeString(pubB64)
+	if err1 != nil || err2 != nil || len(seed) != ed25519.SeedSize {
+		t.Fatalf("output:\n%s", out.String())
+	}
+	if !bytes.Equal(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey), pub) {
+		t.Fatal("the public key does not match the signing key")
+	}
+	if err := run([]string{"keys", "bad id"}, ".", &out); err == nil {
+		t.Fatal("invalid kid accepted")
+	}
+	out.Reset()
+	if err := run([]string{"secret"}, ".", &out); err != nil || len(strings.TrimSpace(out.String())) != 64 {
+		t.Fatalf("secret = %q, %v", out.String(), err)
 	}
 }

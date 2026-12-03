@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/config"
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"github.com/omarmaarouf18/weft/kit/service"
 )
@@ -53,8 +57,8 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	env := map[string]string{
-		"APP_ENV":    "test",
-		"JWT_SECRET": "0123456789abcdef0123456789abcdef", "INTERNAL_SERVICE_TOKEN": internalTok,
+		"APP_ENV":                "test",
+		"INTERNAL_SERVICE_TOKEN": internalTok,
 	}
 	s, err := service.New("auth", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
 	if err != nil {
@@ -229,7 +233,7 @@ func TestValidationAndRateLimit(t *testing.T) {
 }
 
 func TestProductionRefusesLogSenders(t *testing.T) {
-	env := map[string]string{"APP_ENV": "local", "JWT_SECRET": "0123456789abcdef0123456789abcdef"}
+	env := map[string]string{"APP_ENV": "local"}
 	s, err := service.New("auth", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
 	if err != nil {
 		t.Fatal(err)
@@ -241,5 +245,54 @@ func TestProductionRefusesLogSenders(t *testing.T) {
 	s.Config.Dev = false
 	if _, err := build(s, nil); err == nil {
 		t.Fatal("log senders must be refused outside dev")
+	}
+}
+
+// A service that only verifies fetches the public keys from /internal/jwks
+// and accepts auth's tokens; it holds no key that could mint one.
+func TestTokensVerifyThroughJWKS(t *testing.T) {
+	h := newHarness(t)
+	access, _, userID := h.login("email", "jwks@example.com")
+
+	rk, err := jwt.NewRemoteKeys(jwt.RemoteOptions{URL: h.srv.URL + "/internal/jwks", Header: http.Header{"X-Internal-Token": {internalTok}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := jwt.New(jwt.Options{Keys: rk, Dev: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := verifier.Verify(context.Background(), access)
+	if err != nil || c.UserID != userID {
+		t.Fatalf("Verify through JWKS = %v, %v", c, err)
+	}
+	if _, err := verifier.Issue(jwt.Subject{UserID: "x"}); !errors.Is(err, jwt.ErrCannotSign) {
+		t.Fatalf("a verifier must not be able to sign: %v", err)
+	}
+	// The internal route needs the internal token; the public one does not.
+	if st, _ := h.do("GET", "/internal/jwks", "", nil); st != http.StatusUnauthorized && st != http.StatusForbidden {
+		t.Fatalf("/internal/jwks without the token: %d", st)
+	}
+	if st, out := h.do("GET", "/auth/.well-known/jwks.json", "", nil); st != 200 || len(out["keys"].([]any)) != 1 {
+		t.Fatalf("public JWKS: %d %v", st, out)
+	}
+}
+
+func TestProductionNeedsSigningAndOTPKeys(t *testing.T) {
+	env := map[string]string{"APP_ENV": "production"}
+	s, err := service.New("auth", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
+	if err == nil {
+		defer s.Shutdown(context.Background())
+		_, err = build(s, nil)
+	}
+	if err == nil {
+		t.Fatal("production without keys must fail")
+	}
+	// service.New already refuses production without mTLS; build is reached
+	// only with it. Check the auth-specific messages through the env alone.
+	e := config.FromMap(env)
+	jwt.SigningKeysFromEnv(e, jwt.EnvOptions{})
+	if e.Err() == nil || !strings.Contains(e.Err().Error(), "JWT_SIGNING_KEYS") {
+		t.Fatalf("missing signing keys not reported: %v", e.Err())
 	}
 }

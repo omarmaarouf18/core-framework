@@ -56,6 +56,8 @@ type Auth struct {
 	lockout *ratelimit.AuthRateLimiter
 	log     *slog.Logger
 	svc     *service.Service
+	// signing is the Ed25519 key set behind /jwks; nil in legacy HS256 mode.
+	signing *jwt.SigningKeys
 }
 
 var (
@@ -81,6 +83,15 @@ func normalize(channel, dest string) (string, error) {
 		return "", errors.New("unsupported channel")
 	}
 	return dest, nil
+}
+
+// randomSecret is a dev-only key: 32 random bytes, hex.
+func randomSecret() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic("auth: no randomness: " + err.Error())
+	}
+	return hex.EncodeToString(b)
 }
 
 func deriveKey(secret, purpose string) []byte {

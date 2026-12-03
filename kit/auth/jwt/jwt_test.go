@@ -29,7 +29,7 @@ func (d *downStore) Get(ctx context.Context, k string) ([]byte, bool, error) {
 func newManager(t *testing.T) (*Manager, *downStore) {
 	t.Helper()
 	st := &downStore{Store: kv.NewMemory(kv.MemoryOptions{})}
-	m, err := New(Options{Secret: secret, Store: st, Issuer: "core"})
+	m, err := New(Options{Keys: testKeys(t), Store: st, Issuer: "core"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +64,10 @@ func TestRejectsForeignAlgorithmsAndIssuers(t *testing.T) {
 	if _, err := m.Verify(ctx, s); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("HS512: %v", err)
 	}
-	other := gojwt.NewWithClaims(gojwt.SigningMethodHS256, Claims{UserID: "u1", RegisteredClaims: gojwt.RegisteredClaims{Issuer: "someone-else"}})
-	s, _ = other.SignedString([]byte(secret))
+	// Correct key and algorithm, wrong issuer.
+	other := gojwt.NewWithClaims(gojwt.SigningMethodEdDSA, Claims{UserID: "u1", RegisteredClaims: gojwt.RegisteredClaims{Issuer: "someone-else"}})
+	other.Header["kid"] = testKey.ID
+	s, _ = other.SignedString(testKey.Private)
 	if _, err := m.Verify(ctx, s); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("foreign issuer: %v", err)
 	}
@@ -128,17 +130,17 @@ func TestFailsClosedWhenStoreIsDown(t *testing.T) {
 }
 
 func TestConstructionRules(t *testing.T) {
-	if _, err := New(Options{Secret: secret}); !errors.Is(err, ErrNoStore) {
+	if _, err := New(Options{Keys: SharedSecret(secret)}); !errors.Is(err, ErrNoStore) {
 		t.Fatalf("no store outside dev: %v", err)
 	}
-	if _, err := New(Options{Secret: secret, Dev: true}); err != nil {
+	if _, err := New(Options{Keys: SharedSecret(secret), Dev: true}); err != nil {
 		t.Fatalf("dev without a store: %v", err)
 	}
-	if _, err := New(Options{Secret: secret, Dev: true, AccessTTL: time.Minute}); err == nil {
+	if _, err := New(Options{Keys: SharedSecret(secret), Dev: true, AccessTTL: time.Minute}); err == nil {
 		t.Fatal("TTL below minimum must be refused")
 	}
 	if _, err := New(Options{Dev: true}); err == nil {
-		t.Fatal("empty secret must be refused")
+		t.Fatal("missing keys must be refused")
 	}
 }
 
@@ -150,7 +152,7 @@ func TestRevocationsAreAnnounced(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sub.Close()
-	m, err := New(Options{Secret: secret, Store: kv.NewMemory(kv.MemoryOptions{}), Events: ps})
+	m, err := New(Options{Keys: testKeys(t), Store: kv.NewMemory(kv.MemoryOptions{}), Events: ps})
 	if err != nil {
 		t.Fatal(err)
 	}

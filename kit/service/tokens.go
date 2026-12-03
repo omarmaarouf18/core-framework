@@ -1,0 +1,36 @@
+package service
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/omarmaarouf18/weft/kit/auth"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+)
+
+// HTTPClient is a plain HTTP client with the service's outbound TLS (mutual
+// TLS outside dev) and a 10 s timeout, for calls that do not need
+// svcclient's retries and breaker (fetching a key set, a health probe).
+func (s *Service) HTTPClient() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = s.ClientTLS
+	return &http.Client{Transport: t, Timeout: 10 * time.Second}
+}
+
+// TokenVerifier builds the verifier of end-user access tokens for a service
+// that does not issue them: keys from JWT_PUBLIC_KEYS or JWT_JWKS_URL
+// (fetched over mutual TLS, with the internal token when one is set; see
+// jwt.VerifierKeysFromEnv), revocation from s.KV, and revocation notices on
+// s.PubSub. Configuration problems are returned together with the rest of
+// s.Env's.
+func (s *Service) TokenVerifier() (*jwt.Manager, error) {
+	var hdr http.Header
+	if s.Config.InternalToken != "" {
+		hdr = http.Header{auth.HeaderInternalToken: {s.Config.InternalToken}}
+	}
+	keys := jwt.VerifierKeysFromEnv(s.Env, jwt.EnvOptions{HTTPClient: s.HTTPClient(), Header: hdr, Logger: s.Log})
+	if err := s.Env.Err(); err != nil {
+		return nil, err
+	}
+	return jwt.New(jwt.Options{Keys: keys, Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev, Logger: s.Log})
+}

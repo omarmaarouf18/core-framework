@@ -8,15 +8,15 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"github.com/omarmaarouf18/weft/kit/service"
+	"github.com/omarmaarouf18/weft/kit/testutil"
 )
 
-const testSecret = "0123456789abcdef0123456789abcdef"
 
 func TestCreateAndRead(t *testing.T) {
-	env := map[string]string{"APP_ENV": "test", "JWT_SECRET": testSecret}
+	tk := testutil.NewTokens(t)
+	env := map[string]string{"APP_ENV": "test", "JWT_PUBLIC_KEYS": tk.PublicKeys}
 	s, err := service.New("{{.Name}}", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
 	if err != nil {
 		t.Fatal(err)
@@ -28,9 +28,7 @@ func TestCreateAndRead(t *testing.T) {
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 
-	m, _ := jwt.New(jwt.Options{Secret: testSecret, Dev: true})
-	alice, _ := m.Issue(jwt.Subject{UserID: "alice"})
-	bob, _ := m.Issue(jwt.Subject{UserID: "bob"})
+	alice, bob := tk.Token(t, "alice"), tk.Token(t, "bob")
 
 	call := func(method, path, token string, body any) (int, map[string]any) {
 		var b bytes.Buffer

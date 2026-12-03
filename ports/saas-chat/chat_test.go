@@ -121,7 +121,7 @@ func newEnv(t *testing.T) *env {
 	notifySrv := httptest.NewServer(http.HandlerFunc(f.notify))
 	t.Cleanup(func() { authSrv.Close(); userSrv.Close(); notifySrv.Close() })
 	vars := map[string]string{
-		"APP_ENV": "test", "JWT_SECRET": testSecret, "INTERNAL_SERVICE_TOKEN": internalTok,
+		"APP_ENV": "test", "JWT_ALGORITHM": "HS256", "JWT_SECRET": testSecret, "INTERNAL_SERVICE_TOKEN": internalTok,
 		"AUTH_SERVICE_URL": authSrv.URL, "USER_SERVICE_URL": userSrv.URL, "NOTIFICATION_SERVICE_URL": notifySrv.URL,
 		"ALLOWED_ORIGIN": "https://console.example.com",
 	}
@@ -141,7 +141,7 @@ func newEnv(t *testing.T) *env {
 	}
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	m, _ := jwt.New(jwt.Options{Secret: testSecret, Dev: true})
+	m, _ := jwt.New(jwt.Options{Keys: jwt.SharedSecret(testSecret), Dev: true})
 	return &env{t: t, srv: srv, store: st, f: f, jwt: m}
 }
 

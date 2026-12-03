@@ -5,6 +5,8 @@
 //	POST /auth/refresh       {"refresh_token"}                                    -> new tokens (rotation)
 //	POST /auth/logout        Bearer + optional {"refresh_token"}                  -> 204
 //	GET  /auth/me            Bearer                                               -> user
+//	GET  /auth/.well-known/jwks.json                                              -> public keys (JWKS)
+//	GET  /internal/jwks                       (services)                          -> public keys (JWKS)
 //	GET  /internal/users/{id}                 (X-Internal-Token)                  -> user
 //	POST /internal/users/{id}/revoke          (X-Internal-Token)                  -> 204, signs the user out everywhere
 //	POST /internal/users/{id}/role {"role"}   (X-Internal-Token)                  -> 204
@@ -14,7 +16,11 @@
 //
 // Environment (in addition to the kit's):
 //
-//	JWT_SECRET               shared with services that verify tokens
+//	JWT_SIGNING_KEYS         "kid:base64(seed),..." Ed25519 keys, the first signs (generate: weft keys);
+//	                         other services verify with the public halves (JWT_PUBLIC_KEYS or
+//	                         JWT_JWKS_URL pointing at /internal/jwks). Random per process in dev.
+//	JWT_ALGORITHM            EdDSA (default) | HS256 (legacy, with JWT_SECRET)
+//	OTP_KEY                  keys the one-time-code hashes (32+ bytes; random per process in dev)
 //	ACCESS_TTL               access token lifetime (default 15m)
 //	REFRESH_TTL              refresh token lifetime (default 720h)
 //	OTP_CHANNELS             "email,phone" (default both)
@@ -73,7 +79,16 @@ func build(s *service.Service, db *gomongo.Database) (*Auth, error) {
 			env.Check(errors.New("config: OTP_CHANNELS accepts only email and phone"))
 		}
 	}
-	secret := env.Secret("JWT_SECRET") // also keys the OTP hashes (derived key)
+	keys, signing := jwt.SigningKeysFromEnv(env, jwt.EnvOptions{Logger: s.Log})
+	otpSecret := env.OptionalSecret("OTP_KEY")
+	if otpSecret == "" {
+		if !env.Dev() {
+			env.Check(errors.New("config: OTP_KEY is required outside dev"))
+		} else {
+			otpSecret = randomSecret()
+			s.Log.Warn("auth: OTP_KEY unset, using a random dev key (pending codes end with the process)")
+		}
+	}
 	senders := map[string]Sender{}
 	if slices.Contains(cfg.Channels, ChannelEmail) {
 		senders[ChannelEmail] = emailSender(s)
@@ -85,7 +100,7 @@ func build(s *service.Service, db *gomongo.Database) (*Auth, error) {
 		return nil, err
 	}
 
-	jwtm, err := jwt.New(jwt.Options{Secret: secret, Store: s.KV, Events: s.PubSub, AccessTTL: cfg.AccessTTL, Dev: s.Config.Dev, Logger: s.Log})
+	jwtm, err := jwt.New(jwt.Options{Keys: keys, Store: s.KV, Events: s.PubSub, AccessTTL: cfg.AccessTTL, Dev: s.Config.Dev, Logger: s.Log})
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +117,7 @@ func build(s *service.Service, db *gomongo.Database) (*Auth, error) {
 	}
 	a := &Auth{
 		cfg: cfg, jwt: jwtm, users: users, kv: storeKV{s.KV}, senders: senders,
-		otpKey: deriveKey(secret, "otp"), log: s.Log, svc: s,
+		otpKey: deriveKey(otpSecret, "otp"), log: s.Log, svc: s, signing: signing,
 		// A nil s.Limits (driver missing outside dev) makes these deny
 		// every request: fail closed.
 		destLimiter: ratelimit.NewRateLimiter(s.Limits, 5, 15*time.Minute, "auth:otp:dest"),
@@ -121,6 +136,12 @@ func (a *Auth) routes(s *service.Service) {
 	s.HandleFunc("POST /auth/refresh", a.refresh)
 	s.Handle("POST /auth/logout", user(http.HandlerFunc(a.logout)))
 	s.Handle("GET /auth/me", user(http.HandlerFunc(a.me)))
+	if a.signing != nil {
+		// Public keys are not secret: the gateway can expose them to clients,
+		// and services fetch them on the internal route.
+		s.Handle("GET /auth/.well-known/jwks.json", a.signing.JWKSHandler())
+		s.Handle("GET /internal/jwks", internal(a.signing.JWKSHandler()))
+	}
 	s.Handle("GET /internal/users/{id}", internal(http.HandlerFunc(a.internalUser)))
 	s.Handle("POST /internal/users/{id}/revoke", internal(http.HandlerFunc(a.internalRevoke)))
 	s.Handle("POST /internal/users/{id}/role", internal(http.HandlerFunc(a.internalRole)))

@@ -1,13 +1,19 @@
 // Command weft is the weft command line: it scaffolds new services.
 //
 //	weft new service <name>    create services/<name> and wire it into compose and the gateway
+//	weft keys [kid]            print a new Ed25519 token key: JWT_SIGNING_KEYS (auth) and JWT_PUBLIC_KEYS
+//	weft secret                print a random 32-byte secret (OTP_KEY, INTERNAL_SERVICE_TOKEN, ...)
 //
 // Run it from the repository root (the directory with go.work).
 package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"embed"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/format"
@@ -17,6 +23,7 @@ import (
 	"regexp"
 	"strings"
 	"text/template"
+	"time"
 )
 
 //go:embed templates/*.tmpl
@@ -35,10 +42,24 @@ func main() {
 }
 
 func run(args []string, root string, out io.Writer) error {
-	if len(args) == 3 && args[0] == "new" && args[1] == "service" {
+	switch {
+	case len(args) == 3 && args[0] == "new" && args[1] == "service":
 		return newService(root, args[2], out)
+	case len(args) >= 1 && len(args) <= 2 && args[0] == "keys":
+		kid := "k" + time.Now().UTC().Format("20060102")
+		if len(args) == 2 {
+			kid = args[1]
+		}
+		return printKeys(kid, out)
+	case len(args) == 1 && args[0] == "secret":
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(out, hex.EncodeToString(b))
+		return err
 	}
-	return errors.New("usage: weft new service <name>")
+	return errors.New("usage: weft new service <name> | weft keys [kid] | weft secret")
 }
 
 // Data feeds the templates.
@@ -144,4 +165,26 @@ func ident(name string, upper bool) string {
 		parts[i] = strings.ToUpper(p[:1]) + p[1:]
 	}
 	return strings.Join(parts, "")
+}
+
+var kidRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// printKeys prints a new Ed25519 key in the formats jwt.ParseSigningKeys and
+// jwt.ParsePublicKeys read.
+func printKeys(kid string, out io.Writer) error {
+	if !kidRe.MatchString(kid) {
+		return fmt.Errorf("invalid key id %q: 1-64 letters, digits, . _ -", kid)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, `# auth only (secret). To rotate, put the new key first and keep the old
+# one after it until the longest token has expired, then drop it.
+JWT_SIGNING_KEYS=%s:%s
+
+# services that verify tokens without fetching auth's JWKS (public):
+JWT_PUBLIC_KEYS=%s:%s
+`, kid, base64.StdEncoding.EncodeToString(priv.Seed()), kid, base64.StdEncoding.EncodeToString(pub))
+	return err
 }
