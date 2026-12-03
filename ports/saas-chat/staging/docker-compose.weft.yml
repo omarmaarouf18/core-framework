@@ -1,0 +1,46 @@
+# Overlay for saas-core's staging stack: swaps the original chat-service for
+# the weft port (ports/saas-chat) and keeps everything else real (gateway,
+# auth, user, notification, console, Mongo, Redis, Caddy, mTLS).
+#
+# Used by run.sh; WEFT_DIR is the weft checkout to build from (absolute path).
+# Needs Docker Compose >= 2.24.4 for the !override tags.
+services:
+  chat-service:
+    build: !override
+      context: ${WEFT_DIR:?set WEFT_DIR to the weft checkout}
+      dockerfile: Dockerfile
+      args:
+        PKG: ports/saas-chat
+    image: weft-saas-chat:staging
+    container_name: staging-weft-chat-service
+    volumes: !override
+      # /certs, not /app/certs: in the weft image /app is the binary itself.
+      - ../certs/ca.crt:/certs/ca.crt:ro
+      - ../certs/chat-service.crt:/certs/chat-service.crt:ro
+      - ../certs/chat-service.key:/certs/chat-service.key:ro
+      # Mounted on the distroless nonroot home so a fresh volume is owned by
+      # uid 65532. A separate volume: the old service's attachments are
+      # encrypted in a format the port does not read (docs/ports/saas-chat.md).
+      - weft_chat_data:/home/nonroot
+    environment:
+      # The original service read MONGO_INITDB_DATABASE; the kit reads
+      # MONGO_DATABASE. Same database, so existing tickets and history stay.
+      MONGO_DATABASE: ${MONGO_INITDB_DATABASE}
+      STORAGE_BASE_DIR: /home/nonroot/attachments
+      TLS_CERT_PATH: /certs/chat-service.crt
+      TLS_KEY_PATH: /certs/chat-service.key
+      TLS_CA_PATH: /certs/ca.crt
+      # Exact origins only: the kit does not read "*" (staging's value) and does
+      # not hard-code any origin the way the original did. These are the local
+      # clients: the mobile app (CHAT_WS_ORIGIN default) and the reviewer
+      # console through Caddy. Override with WEFT_CHAT_ORIGINS.
+      ALLOWED_ORIGIN: ${WEFT_CHAT_ORIGINS:-http://localhost:3000,http://localhost:8091,http://kyc.localhost:8088}
+    healthcheck:
+      test: ["CMD", "/app", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  weft_chat_data:
+    name: staging_weft_chat_data

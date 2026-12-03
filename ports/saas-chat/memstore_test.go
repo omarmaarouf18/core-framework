@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// memStore is the test double of Store with the same semantics.
+type memStore struct {
+	mu       sync.Mutex
+	messages []Message
+	agents   map[string]Agent // by token digest
+	tickets  map[string]*Ticket
+	audit    []AuditRecord
+}
+
+func newMemStore() *memStore {
+	return &memStore{agents: map[string]Agent{}, tickets: map[string]*Ticket{}}
+}
+
+func (m *memStore) addAgent(id, token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.agents[hashToken(token)] = Agent{ID: id, Status: "available"}
+}
+
+func (m *memStore) SaveMessage(_ context.Context, msg *Message) error {
+	stamp(msg)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.messages = append(m.messages, *msg)
+	return nil
+}
+
+func (m *memStore) History(_ context.Context, channel string, limit int64) ([]Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Message
+	for _, msg := range m.messages {
+		if msg.Channel == channel {
+			out = append(out, msg)
+		}
+	}
+	if int64(len(out)) > limit {
+		out = out[int64(len(out))-limit:]
+	}
+	return out, nil
+}
+
+func (m *memStore) AgentByToken(_ context.Context, token string) (*Agent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.agents[hashToken(token)]
+	if !ok {
+		return nil, errNotFound
+	}
+	return &a, nil
+}
+
+func (m *memStore) ReleaseStrandedAgents(context.Context) (int64, error) { return 0, nil }
+
+func (m *memStore) CreateTicket(_ context.Context, customerID, contextID string) (*Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := &Ticket{ID: newID("tkt-"), CustomerID: customerID, ContextID: contextID, Status: StatusPending, CreatedAt: time.Now().UTC()}
+	m.tickets[t.ID] = t
+	cp := *t
+	return &cp, nil
+}
+
+func (m *memStore) Ticket(_ context.Context, id string) (*Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[id]
+	if !ok {
+		return nil, errNotFound
+	}
+	cp := *t
+	return &cp, nil
+}
+
+func (m *memStore) filter(keep func(*Ticket) bool, p Page) ([]Ticket, int64) {
+	p = p.normalize()
+	var all []Ticket
+	for _, t := range m.tickets {
+		if keep(t) {
+			all = append(all, *t)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].CreatedAt.After(all[j].CreatedAt) })
+	start := (p.Page - 1) * p.Limit
+	out := []Ticket{}
+	for i := start; i < int64(len(all)) && i < start+p.Limit; i++ {
+		out = append(out, all[i])
+	}
+	return out, int64(len(all))
+}
+
+func (m *memStore) ListTickets(_ context.Context, status, search string, p Page) ([]Ticket, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out, n := m.filter(func(t *Ticket) bool {
+		return (status == "" || t.Status == status) && (search == "" || strings.Contains(t.ID+t.CustomerID+t.ContextID, search))
+	}, p)
+	return out, n, nil
+}
+
+func (m *memStore) CustomerTickets(_ context.Context, customerID string, p Page) ([]Ticket, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out, n := m.filter(func(t *Ticket) bool { return t.CustomerID == customerID }, p)
+	return out, n, nil
+}
+
+func (m *memStore) AcceptTicket(_ context.Context, id, reviewerID string) (*Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[id]
+	if !ok {
+		return nil, errNotFound
+	}
+	if t.Status != StatusPending {
+		return nil, errNotPending
+	}
+	t.Status, t.AssignedAgentID, t.AssignedReviewer = StatusAssigned, reviewerID, reviewerID
+	cp := *t
+	return &cp, nil
+}
+
+func (m *memStore) ResolveTicket(_ context.Context, id, note, reviewerID string) (*Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[id]
+	if !ok {
+		return nil, errNotFound
+	}
+	if t.Status == StatusResolved {
+		return nil, errAlreadyDone
+	}
+	now := time.Now().UTC()
+	t.Status, t.ResolutionNote, t.ResolvedBy, t.ResolvedAt = StatusResolved, note, reviewerID, &now
+	cp := *t
+	return &cp, nil
+}
+
+func (m *memStore) TicketCounts(context.Context) (int64, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var open, assigned int64
+	for _, t := range m.tickets {
+		switch t.Status {
+		case StatusPending:
+			open++
+		case StatusAssigned:
+			assigned++
+		}
+	}
+	return open, assigned, nil
+}
+
+func (m *memStore) AppendAudit(_ context.Context, r *AuditRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.audit = append(m.audit, *r)
+	return nil
+}
+
+func (m *memStore) ListAudit(_ context.Context, f AuditFilter, limit int64) ([]AuditRecord, int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []AuditRecord{}
+	for _, r := range m.audit {
+		if (f.ActorID == "" || r.ActorID == f.ActorID) && (f.Action == "" || r.Action == f.Action) && (f.TargetID == "" || r.TargetID == f.TargetID) {
+			out = append(out, r)
+		}
+	}
+	total := int64(len(out))
+	if int64(len(out)) > limit {
+		out = out[:limit]
+	}
+	return out, total, nil
+}

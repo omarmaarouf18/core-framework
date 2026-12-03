@@ -67,7 +67,8 @@ If a doc and the code disagree, **stop and ask** rather than guessing which one 
 kit/            library module (see README package table)
 services/       gateway, auth, notification (one module, package main each)
 examples/       orders: complete reference service
-tools/weft/  generator + templates
+ports/          existing services rebuilt on weft (saas-chat), with reports in docs/ports/
+tools/weft/     generator + templates
 deploy/         docker-compose for the local stack, .env.example
 scripts/        gate, stamps, commit, release, tool install, smoke test
 tools/versions.env   pinned Go and gate tool versions
