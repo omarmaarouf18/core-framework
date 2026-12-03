@@ -9,3 +9,4 @@ coverage.out
 .env.*
 !.env.example
 staging-results/
+dev-keys.env

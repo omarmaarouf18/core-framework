@@ -52,12 +52,13 @@ exits, `-healthcheck` probes the local `/healthz`.
    instead of skipping the check.
 3. **Mutual TLS between services outside dev**, on HTTP and gRPC, inbound and outbound
    (`tlsx.ServerConfig`, `tlsx.ClientConfig`). Only the gateway's public listener is exempt.
-4. **Two trust headers, never mixed:** the gateway adds `X-Gateway-Secret` to public traffic and
-   strips any client-sent `X-Internal-Token`; services use `X-Internal-Token` only between themselves.
-5. **Errors to clients are sanitized** (`httpx.WriteSafeError`): a stable code and a request id, the
+4. **Callers are identified by their certificates** (ADR 0007): public routes accept only the
+   gateway's, internal routes only the services they name. Shared header secrets are for dev.
+5. **Only the token issuer can sign** (ADR 0006): services verify Ed25519 tokens with public keys.
+6. **Errors to clients are sanitized** (`httpx.WriteSafeError`): a stable code and a request id, the
    details only in the server log.
-6. **Every configuration problem is reported at start-up, at once**, and secret values never appear
-   in messages.
+7. **Every configuration problem is reported at start-up, at once**, and secret values never appear
+   in messages; secrets can come from files (`NAME_FILE`).
 
 ## Communication
 
@@ -76,17 +77,16 @@ services in the logs and in a tracing backend.
 
 ## Observability
 
-Every service exposes `/metrics` (Prometheus text format), `/healthz` (liveness) and `/readyz`
-(readiness, including each driver's check). On shutdown, readiness fails first, then listeners
-drain, then consumers stop.
+Every service exposes `/metrics` (Prometheus text format: HTTP, gRPC and bus metrics), `/healthz`
+(liveness) and `/readyz` (readiness, including each driver's check). On shutdown, readiness fails
+first, then listeners drain, then consumers stop.
 
-Spans are created through the OpenTelemetry API. To export them, install a TracerProvider in the
-deployment; an OTLP exporter is not bundled yet.
+Spans are created through the OpenTelemetry API for HTTP, gRPC, service calls and bus messages; the
+`otlp` driver exports them to a collector.
 
 ## Roadmap
 
 * More drivers (PostgreSQL, NATS, Kafka), one module each, as they are needed
-* OTLP trace exporter module
 * Protocol Buffers code generation in `weft`
 * A Flutter client package
 

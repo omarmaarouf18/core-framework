@@ -88,6 +88,16 @@ Provides all four capabilities over one connection.
 | Keys | bus: `bus:<topic>`, `bus:<topic>:dlq`; rate limits: `ratelimit:count:<key>`, `ratelimit:lockout:<key>`; kv: your keys |
 | Needs | Redis 6.2 or later (`GETDEL`, `SET ... KEEPTTL`) |
 
+### `drivers/otlp`
+
+Exports the traces the kit creates (HTTP, gRPC, service calls, bus) over OTLP/HTTP with JSON encoding.
+It provides no capability; it installs the OpenTelemetry TracerProvider and flushes it at shutdown.
+
+| | |
+|---|---|
+| Environment | `OTEL_EXPORTER_OTLP_ENDPOINT` (or `_TRACES_ENDPOINT`), `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER_ARG` |
+| Options | `Required()`, `WithHTTPClient(c)` |
+
 ### `drivers/mongo`
 
 | | |

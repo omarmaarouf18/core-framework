@@ -3,61 +3,88 @@
 ## Trust boundaries
 
 ```
-internet ──TLS (Caddy or PUBLIC_TLS_*)──▶ gateway ──mTLS──▶ services ──mTLS──▶ services
-                                            │                   │
-                                     adds X-Gateway-Secret   X-Internal-Token on /internal/
-                                     strips X-Internal-Token
+internet ──TLS (edge or PUBLIC_TLS_*)──▶ gateway ──mTLS──▶ services ──mTLS──▶ services
+                                           │                  │
+                              certificate "gateway"     certificate "<service>":
+                              strips X-Internal-Token   checked per route (ServicesOnly)
 ```
 
 | Boundary | Control | Where |
 |---|---|---|
 | Internet → gateway | TLS at the edge; per-IP rate limit; CORS allowlist; `/internal/` and encoded-slash paths refused; client `X-Forwarded-For` trusted only from `TRUSTED_PROXIES` | `services/gateway` |
-| Gateway → service | mTLS outside dev; `X-Gateway-Secret` required on every non-internal route (`service.BehindGateway`) | `kit/service`, `kit/auth` |
-| Service → service | mTLS outside dev; `X-Internal-Token` on `/internal/` routes, gRPC metadata `x-internal-token` | `kit/svcclient`, `kit/grpcx`, `kit/auth` |
-| End user → data | JWT verified in each service (`auth.RequireUser`); ownership checked; other users' resources answer 404 | services |
+| Gateway → service | Mutual TLS; public routes accept only the certificate named `GATEWAY_IDENTITY` (`service.BehindGateway`) | `kit/service`, `kit/auth` |
+| Service → service | Mutual TLS; internal routes name the services allowed to call (`s.ServicesOnly("billing")`), never the gateway; gRPC applies the same rule | `kit/auth`, `kit/grpcx` |
+| End user → data | Access token verified in each service with the issuer's public keys; ownership checked; other users' resources answer 404 | services |
+
+**Identity is the certificate** (ADR 0007). Each service gets a certificate from the internal CA whose
+first DNS SAN (or CN) is its name. No secret shared between services is needed outside dev: a
+compromised service can call only the routes that name it, and cannot pass as the gateway. The shared
+`X-Gateway-Secret` / `X-Internal-Token` headers remain for dev (no TLS) and for systems that have not
+issued service certificates (`auth.GatewayOnly`, `auth.InternalOnly`).
 
 ## Production is the default
 
 `APP_ENV=local` and `APP_ENV=test` are dev. Anything else, unset and typos included, is production,
-where the kit refuses to start with: plain or server-only TLS between services, missing or weak
-shared secrets (fewer than 32 bytes or placeholder values), a missing gateway secret or internal token
-on a `BehindGateway` service, a `Required` driver without its settings, and log-only OTP senders. Every problem is reported at once and no secret value is printed.
+where a service refuses to start with: plain or server-only TLS between services, weak or placeholder
+secrets (fewer than 32 bytes), a token issuer without signing keys or a verifier without public keys,
+a `Required` driver without its settings, plain-http token-key or trace endpoints, and log-only OTP
+senders. Every problem is reported at once and no secret value is printed.
+
+Any variable can be read from a file (`NAME_FILE`), the way Docker and Kubernetes mount secrets, so
+secrets need not live in the process environment.
 
 ## Fail closed
 
-| Check | When its store is down |
+| Check | When it cannot run |
 |---|---|
-| JWT revocation (token, session, user) | request rejected (one 500 ms retry for a blip) |
-| Rate limits and lockouts | request rejected with 429 (also when no store is configured) |
-| Readiness | `/readyz` fails, load balancer drains the instance |
+| Token signature | keys unavailable (JWKS unreachable, nothing cached) → 503; cached keys keep working while the issuer is down |
+| Token revocation (token, session, user) | store unreachable → request rejected (one 500 ms retry for a blip) |
+| Rate limits and lockouts | store unreachable or not configured → 429 |
+| Service identity | no verified certificate outside dev → 401 |
+| Readiness | `/readyz` fails, the load balancer drains the instance |
 
 ## Tokens (services/auth)
 
-- Access tokens: HS256, 15 minutes by default (5 min to 24 h allowed), algorithm pinned, issuer
-  checked when configured. Carry `user_id`, `role`, optional `tenant_id`, `sid` (session), `amr`.
+- **Signing** (ADR 0006): Ed25519. Only auth holds private keys (`JWT_SIGNING_KEYS`). Services verify
+  with the public keys, fixed (`JWT_PUBLIC_KEYS`) or fetched from auth's JWKS (`JWT_JWKS_URL`,
+  `/internal/jwks` over mutual TLS; `/auth/.well-known/jwks.json` publicly). A compromised service can
+  verify tokens but never mint one.
+- **Key ids and rotation**: every token names its key (`kid`). To rotate, put a new key first in
+  `JWT_SIGNING_KEYS` and keep the old one after it; verifiers pick the new key up from JWKS (or add it
+  to `JWT_PUBLIC_KEYS` first). Remove the old key after the longest token lifetime. `weft keys`
+  generates keys.
+- **Algorithm pinning**: a verifier accepts only its key set's algorithm, so `alg: none` and HS/EdDSA
+  confusion fail. HS256 with a shared `JWT_SECRET` exists only as an explicit legacy mode
+  (`JWT_ALGORITHM=HS256`) for verifying tokens of issuers that have not moved yet.
+- Access tokens: 15 minutes by default (5 min to 24 h), issuer checked when configured. Claims:
+  `user_id`, `role`, optional `tenant_id`, `sid` (session), `amr`.
 - Refresh tokens: 32 random bytes, stored only as a SHA-256 hash, rotated on every use. **Reuse of a
   consumed refresh token revokes the whole session** (theft detection).
-- One-time codes: 6 digits, HMAC'd with a key derived from `JWT_SECRET`, 5 minutes, single use
-  (atomic delete), burned after 5 wrong attempts. Wrong codes also feed a per-address lockout (5
-  failures in 24 h lock 30 s, doubling to 5 min). Requests are limited per address (5 / 15 min) and per
-  IP (30 / 15 min). The response never reveals whether an address has an account.
+- One-time codes: 6 digits, HMAC'd with their own key (`OTP_KEY`), 5 minutes, single use (atomic
+  take), burned after 5 wrong attempts. Wrong codes also feed a per-address lockout (5 failures in
+  24 h lock 30 s, doubling to 5 min). Requests are limited per address (5 / 15 min) and per IP
+  (30 / 15 min). The response never reveals whether an address has an account.
 - Logout revokes the session; `/internal/users/{id}/revoke` signs a user out everywhere; role changes
-  revoke existing tokens so the new role applies at once.
-- Revocation markers live in the shared `kv.Store`; each session or user revocation is published on
-  `account:events` (`pubsub`), and WebSocket hubs on every instance close the affected connections.
-
-**Shared-secret note.** HS256 means every service holding `JWT_SECRET` could mint tokens. That is the
-accepted trade-off for a small trusted fleet; moving to asymmetric signing (auth signs, services
-verify) is recorded as a future option in ADR-0003.
+  revoke existing tokens so the new role applies at once. Revocation markers live in the shared
+  `kv.Store`; each revocation is published on `account:events` (`pubsub`), and WebSocket hubs on every
+  instance close the affected connections.
 
 ## Transport
 
-- `tlsx.ServerConfig` / `tlsx.ClientConfig` encode the policy: mutual TLS 1.2+ with a shared internal
-  CA outside dev.
-- The gateway is the only `PublicListener`: TLS with `PUBLIC_TLS_*` or plain behind a terminator.
-  Its `/readyz` and `/metrics` are served only on the internal `ADMIN_PORT`.
+- `tlsx.ServerConfig` / `tlsx.ClientConfig` encode the policy: mutual TLS 1.2+ with the internal CA
+  outside dev.
+- The gateway is the only `PublicListener`: TLS with `PUBLIC_TLS_*` or plain behind a terminator. Its
+  `/readyz` and `/metrics` are served only on the internal `ADMIN_PORT`.
 - HTTP servers bound header time (5 s), request time (`HTTP_READ_TIMEOUT`, 60 s), header size (64 KiB),
   and bodies (1 MiB; 10 MiB under configured upload prefixes).
+
+## Data at rest
+
+- `storage` encrypts every file with AES-256-GCM, the object key bound into the authenticated data.
+- `DOCUMENT_ENCRYPTION_KEY` is a keyring: `"k2:<hex>,k1:<hex>"` encrypts with `k2` and decrypts with
+  both; a key without an id reads files written before the keyring. Rotate by adding a key first,
+  running `Reencrypt` over the stored objects, then removing the old key. The key id is part of the
+  authenticated data, so a file cannot be relabelled to another key.
 
 ## Data handling
 
@@ -69,8 +96,8 @@ verify) is recorded as a future option in ADR-0003.
 
 ## WebSockets
 
-Origin allowlist (`WS_ORIGINS`), 64 KiB frames, ping/pong deadlines, a bounded send buffer (slow
-clients are dropped), at most 10 connections per user per instance (oldest closed first).
+Exact origin allowlist (`WS_ORIGINS`), 64 KiB frames, ping/pong deadlines, a bounded send buffer
+(slow clients are dropped), at most 10 connections per user per instance (oldest closed first).
 
 ## Supply chain
 
