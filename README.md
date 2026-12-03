@@ -11,7 +11,9 @@ way of the code that is actually yours.
   (event bus, key-value store, pub/sub, rate-limit store) and ships an in-memory implementation of
   each. Databases, caches and brokers are **drivers**, separate modules you plug in.
 - **Secure by default.** Anything that is not `APP_ENV=local|test` is production: mutual TLS between
-  services, strong secrets, sanitized errors, and checks that fail closed.
+  services, which identify each other by certificate with per-route allow lists; Ed25519 access
+  tokens that only the issuer can sign, with key rotation; rotating file-encryption keys; secrets
+  from files; sanitized errors; checks that fail closed.
 - **Batteries you can leave in the box.** Ready-made gateway, auth and notification services run as
   they are, configured by environment, when you need them.
 - **One call to a running service.** `service.Main` wires everything; a generator scaffolds new
@@ -48,7 +50,7 @@ A complete example with authentication, persistence and events in both direction
 | Part | What it is | Module |
 |---|---|---|
 | **kit** | The framework: service bootstrap and the building blocks | `github.com/omarmaarouf18/weft/kit` |
-| **drivers** | Infrastructure behind the kit's interfaces | `.../drivers/redis`, `.../drivers/mongo` |
+| **drivers** | Infrastructure behind the kit's interfaces | `.../drivers/redis`, `.../drivers/mongo`, `.../drivers/otlp` |
 | **services** | Ready services, run as they are | binaries / images |
 | **weft CLI** | Generator for new services | `go run ./tools/weft` |
 
@@ -61,6 +63,8 @@ A complete example with authentication, persistence and events in both direction
 | Broadcast to every instance | `pubsub.PubSub` | ✓ | ✓ Pub/Sub | |
 | Rate limits and lockouts | `ratelimit.Store` | ✓ | ✓ Lua | |
 | Database handle | driver API | | | ✓ |
+
+The `otlp` driver exports traces to any OpenTelemetry collector.
 
 Every implementation passes the same conformance suite (`bustest`, `kvtest`, `pubsubtest`,
 `ratelimittest`), so a new driver is correct when its suite is green.
@@ -76,16 +80,16 @@ Every implementation passes the same conformance suite (`bustest`, `kvtest`, `pu
 | `kv` | Key-value store with lifetimes, atomic take and replace |
 | `pubsub` | Broadcast to every instance, at most once |
 | `ratelimit` | Rate limits and failed-attempt lockouts, fail closed |
-| `auth/jwt` | HS256 access tokens, sessions, tenants, revocation by token, session or user |
-| `auth` | Middleware: gateway-only, internal-only, end-user JWT with roles |
+| `auth/jwt` | Ed25519 access tokens with key ids, JWKS, rotation; sessions, tenants; revocation by token, session or user |
+| `auth` | Middleware: caller identity from certificates (`ServicesOnly`, `FromGateway`), end-user JWT with roles |
 | `svcclient` | Service-to-service HTTP: mTLS, internal token, request id and trace, retries, circuit breaker |
 | `grpcx` | gRPC server and client: mTLS, token, tracing, metrics, recovery, health, retries |
 | `ws` | WebSocket hub: rooms, per-user delivery, cross-instance fan-out, disconnect on revocation |
-| `obs` | Prometheus metrics, OpenTelemetry propagation, liveness and readiness |
+| `obs` | Prometheus metrics (HTTP, gRPC, bus), OpenTelemetry propagation, liveness and readiness |
 | `httpx` | Middleware, safe errors, request ids, security-event auditor |
 | `tlsx` | TLS loading and the transport policy (mutual TLS outside dev) |
 | `resilience` | Retries with jitter, circuit breakers, response caps |
-| `storage` | Encrypted local file storage |
+| `storage` | Encrypted local file storage with key rotation |
 | `logx`, `redact` | Structured logging with secret redaction |
 | `passwordpolicy`, `textguard`, `secrets`, `testutil` | Small shared rules and helpers |
 

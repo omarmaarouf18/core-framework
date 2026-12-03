@@ -11,6 +11,9 @@ description = "Placeholders and dev-only values that are never real secrets"
 regexes = [
   '''CHANGE_ME[A-Za-z0-9_]*''',
   '''dev-[a-z]+-(secret|token)[a-z0-9-]*''',
+  # The path of an issuer's public key set ("auth:8080/internal/jwks" reads as
+  # key "auth", value "8080/internal/jwks"): public by design, not a credential.
+  '''^([0-9]+/)?internal/jwks$''',
 ]
 
 [[allowlists]]

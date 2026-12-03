@@ -3,6 +3,10 @@
 Everything is read from the environment. A service reports every problem at start-up in one message,
 never printing a secret; run it with `-check-env` to validate and exit.
 
+**Any variable can come from a file**: when `NAME` is unset and `NAME_FILE` names a file, the file's
+content (without the trailing newline) is the value. Mount secrets that way (Docker secrets,
+Kubernetes secret volumes) instead of putting them in the environment. Setting both is an error.
+
 `APP_ENV=local` or `APP_ENV=test` is **dev**. Any other value, including unset or a typo, is
 **production**, where plain HTTP between services, missing mTLS, weak secrets and missing `Required`
 drivers stop the service.
@@ -18,8 +22,9 @@ drivers stop the service.
 | `HTTP_READ_TIMEOUT` | `60s` | Bound on reading one request, body included |
 | `TLS_CERT_PATH`, `TLS_KEY_PATH`, `TLS_CA_PATH` | | Mutual TLS files; required outside dev |
 | `PUBLIC_TLS_CERT_PATH`, `PUBLIC_TLS_KEY_PATH` | | TLS of a `PublicListener` (else plain, behind a terminator) |
-| `INTERNAL_SERVICE_TOKEN` | | Shared secret for service-to-service calls (`X-Internal-Token`) |
-| `GATEWAY_SECRET` | | Secret the gateway adds to public traffic; required by `BehindGateway` services outside dev |
+| `GATEWAY_IDENTITY` | `gateway` | Certificate name of the gateway; `BehindGateway` services accept public routes only from it |
+| `INTERNAL_SERVICE_TOKEN` | | Dev (no TLS) or systems without service certificates: shared service-to-service secret |
+| `GATEWAY_SECRET` | | Dev (no TLS) or a gateway without a certificate: shared secret the gateway adds |
 | `<SERVICE>_URL` | | Base URL of another service, read by `s.Client("<service>")` (`user-service` → `USER_SERVICE_URL`) |
 | `<SERVICE>_GRPC` | | Address of another service, read by `s.Dial("<service>")` |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
@@ -28,6 +33,21 @@ drivers stop the service.
 
 Secrets (`*_SECRET`, `*_TOKEN`, keys) must be at least 32 bytes and not a placeholder outside dev.
 Service-specific settings are read in `setup` through `s.Env`, with the same rules.
+
+Outside dev every service needs a certificate from the internal CA whose first DNS SAN (or CN) is its
+name: that is how services identify each other (see [Security](SECURITY.md)).
+
+## Access tokens
+
+A service that verifies end-user tokens (`s.TokenVerifier()`) reads one of:
+
+| Variable | Meaning |
+|---|---|
+| `JWT_PUBLIC_KEYS` | `"kid:base64(public key),..."`: fixed Ed25519 keys, no network |
+| `JWT_JWKS_URL` | The issuer's key set (for example `https://auth:8080/internal/jwks`), fetched over mutual TLS, cached, refreshed when stale or when a token names a new key; https outside dev |
+| `JWT_ALGORITHM` | `EdDSA` (default) or `HS256`: legacy mode, verifying with the shared `JWT_SECRET` |
+
+`go run ./tools/weft keys` prints a new key pair in these formats.
 
 ## Drivers
 
@@ -41,6 +61,18 @@ Each driver reads its own variables; they apply only to services that use the dr
 | redis | `REDIS_PASSWORD`, `REDIS_SENTINEL_PASSWORD` | URI password | Sentinel credentials |
 | mongo | `MONGO_URI` | | Connection string |
 | mongo | `MONGO_DATABASE` | service name, `-` → `_` | Database |
+| otlp | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | | Full URL of the traces endpoint, or |
+| otlp | `OTEL_EXPORTER_OTLP_ENDPOINT` | | Base URL; `/v1/traces` is appended |
+| otlp | `OTEL_EXPORTER_OTLP_HEADERS` | | `key=value,...` on every export (API keys) |
+| otlp | `OTEL_EXPORTER_OTLP_INSECURE` | `false` | `true` allows a plain-http endpoint outside dev |
+| otlp | `OTEL_SERVICE_NAME` | service name | Resource name of the traces |
+| otlp | `OTEL_TRACES_SAMPLER_ARG` | `1` | Share of new traces kept (0..1) |
+
+## File storage (`kit/storage`)
+
+| Variable | Meaning |
+|---|---|
+| `DOCUMENT_ENCRYPTION_KEY` | One 64-hex key, or a keyring `"k2:<hex>,k1:<hex>"` (the first encrypts, all decrypt) plus optionally one key without an id for files written before the keyring; random per process in dev |
 
 ## Ready services
 
@@ -58,7 +90,9 @@ Each driver reads its own variables; they apply only to services that use the dr
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `JWT_SECRET` | required | Signs tokens; shared with every service that verifies them |
+| `JWT_SIGNING_KEYS` | required outside dev | `"kid:base64(seed),..."` Ed25519 keys; the first signs, all verify; random per process in dev |
+| `OTP_KEY` | required outside dev | Keys the one-time-code hashes; random per process in dev |
+| `JWT_ALGORITHM` | `EdDSA` | `HS256` only for the legacy mode, with `JWT_SECRET` |
 | `ACCESS_TTL` | `15m` | Access-token lifetime (5 min to 24 h) |
 | `REFRESH_TTL` | `720h` | Refresh-token lifetime |
 | `OTP_CHANNELS` | `email,phone` | Sign-in channels |
@@ -72,7 +106,7 @@ Each driver reads its own variables; they apply only to services that use the dr
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `JWT_SECRET` | required | Verifies user tokens |
+| `JWT_PUBLIC_KEYS` or `JWT_JWKS_URL` | one required | Verifies user tokens (see Access tokens) |
 | `WS_ORIGINS` | | Browser origins allowed to open the WebSocket |
 
 The ready services use the redis driver (all of them; the gateway only for rate limits) and the mongo

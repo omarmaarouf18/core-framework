@@ -55,7 +55,7 @@ type UserDeleted struct {
 // setup wires the routes and the consumer. Orders live in db (nil: in
 // memory, dev only).
 func setup(s *service.Service, db *gomongo.Database) error {
-	jwtm, err := jwt.New(jwt.Options{Secret: s.Env.Secret("JWT_SECRET"), Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev})
+	jwtm, err := s.TokenVerifier() // JWT_PUBLIC_KEYS or JWT_JWKS_URL
 	if err != nil {
 		return err
 	}
@@ -72,7 +72,7 @@ func setup(s *service.Service, db *gomongo.Database) error {
 	user := auth.RequireUser(jwtm, auth.UserOptions{})
 	s.Handle("POST /orders", user(http.HandlerFunc(h.create)))
 	s.Handle("GET /orders/{id}", user(http.HandlerFunc(h.get)))
-	s.Handle("GET /internal/orders/{id}", auth.InternalOnly(s.Config.InternalToken)(http.HandlerFunc(h.internalGet)))
+	s.Handle("GET /internal/orders/{id}", s.ServicesOnly()(http.HandlerFunc(h.internalGet)))
 
 	return bus.SubscribeJSON(s.Context(), s.Bus, "users.deleted", s.Name,
 		func(ctx context.Context, ev UserDeleted, _ bus.Message) error {

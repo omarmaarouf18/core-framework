@@ -17,7 +17,8 @@ x-service: &service
     APP_ENV: ${APP_ENV:-local}
     MONGO_URI: mongodb://mongo:27017
     REDIS_URI: redis://redis:6379
-    JWT_SECRET: ${JWT_SECRET}
+    # Services verify end-user tokens with auth's public keys (no shared secret).
+    JWT_JWKS_URL: http://auth:8080/internal/jwks
     GATEWAY_SECRET: ${GATEWAY_SECRET}
     INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN}
   depends_on:
@@ -63,6 +64,9 @@ services:
       <<: *env
       EMAIL_PROVIDER: log
       SMS_PROVIDER: log
+      # Empty in dev: a random key per start. Production: weft keys.
+      JWT_SIGNING_KEYS: ${JWT_SIGNING_KEYS:-}
+      OTP_KEY: ${OTP_KEY}
 
   notification:
     <<: *service

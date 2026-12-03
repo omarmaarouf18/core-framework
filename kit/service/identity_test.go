@@ -1,0 +1,145 @@
+package service
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/omarmaarouf18/weft/kit/auth"
+	"github.com/omarmaarouf18/weft/kit/obs"
+)
+
+// pki is a throwaway internal CA issuing service certificates.
+type pki struct {
+	t      *testing.T
+	dir    string
+	ca     *x509.Certificate
+	caKey  *ecdsa.PrivateKey
+	caPath string
+	serial int64
+}
+
+func newPKI(t *testing.T) *pki {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "internal-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, _ := x509.ParseCertificate(der)
+	p := &pki{t: t, dir: t.TempDir(), ca: ca, caKey: key, serial: 1}
+	p.caPath = p.write("ca.crt", "CERTIFICATE", der)
+	return p
+}
+
+func (p *pki) write(name, typ string, der []byte) string {
+	path := filepath.Join(p.dir, name)
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der}), 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+	return path
+}
+
+// issue returns cert and key files for service name (DNS SAN name, plus
+// 127.0.0.1 so tests can dial it).
+func (p *pki) issue(name string) (certPath, keyPath string) {
+	p.serial++
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(p.serial), Subject: pkix.Name{CommonName: name},
+		DNSNames: []string{name}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, p.ca, &key.PublicKey, p.caKey)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	kd, _ := x509.MarshalECPrivateKey(key)
+	return p.write(name+".crt", "CERTIFICATE", der), p.write(name+".key", "EC PRIVATE KEY", kd)
+}
+
+// client is an mTLS client presenting name's certificate.
+func (p *pki) client(name string) *http.Client {
+	certPath, keyPath := p.issue(name)
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(p.ca)
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		Certificates: []tls.Certificate{pair}, RootCAs: roots, MinVersion: tls.VersionTLS12,
+	}}}
+}
+
+// Production, real mutual TLS: callers are told apart by their certificates
+// with no shared secret configured anywhere.
+func TestServiceIdentityFromCertificates(t *testing.T) {
+	p := newPKI(t)
+	cert, key := p.issue("orders")
+	s, err := New("orders", WithGetenv(envOf(map[string]string{
+		"APP_ENV": "production", "PORT": "0", "GRPC_PORT": "0",
+		"TLS_CERT_PATH": cert, "TLS_KEY_PATH": key, "TLS_CA_PATH": p.caPath,
+	})), BehindGateway(), WithRegistry(obs.NewRegistry()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(auth.ServiceFrom(r.Context()))) }
+	s.HandleFunc("GET /orders", ok)
+	s.Handle("GET /internal/any", s.ServicesOnly()(http.HandlerFunc(ok)))
+	s.Handle("GET /internal/billing-only", s.ServicesOnly("billing")(http.HandlerFunc(ok)))
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Shutdown(context.Background())
+	base := "https://" + local(s.Addr())
+
+	gateway, billing, users := p.client("gateway"), p.client("billing"), p.client("users")
+	cases := []struct {
+		who    string
+		c      *http.Client
+		path   string
+		status int
+		body   string
+	}{
+		{"gateway", gateway, "/orders", 200, ""},
+		{"billing", billing, "/orders", 401, ""}, // public routes only through the gateway
+		{"billing", billing, "/internal/any", 200, "billing"},
+		{"users", users, "/internal/any", 200, "users"},
+		{"gateway", gateway, "/internal/any", 403, ""}, // never through the gateway
+		{"billing", billing, "/internal/billing-only", 200, "billing"},
+		{"users", users, "/internal/billing-only", 403, ""},
+	}
+	for _, c := range cases {
+		resp, err := c.c.Get(base + c.path)
+		if err != nil {
+			t.Fatalf("%s %s: %v", c.who, c.path, err)
+		}
+		b := make([]byte, 64)
+		n, _ := resp.Body.Read(b)
+		resp.Body.Close()
+		if resp.StatusCode != c.status || (c.body != "" && string(b[:n]) != c.body) {
+			t.Errorf("%s %s = %d %q, want %d %q", c.who, c.path, resp.StatusCode, b[:n], c.status, c.body)
+		}
+	}
+
+	// A certificate from another CA never gets past the handshake.
+	if _, err := newPKI(t).client("gateway").Get(base + "/orders"); err == nil {
+		t.Fatal("a certificate from a foreign CA was accepted")
+	}
+}

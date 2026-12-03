@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/bus"
 	"github.com/omarmaarouf18/weft/kit/config"
 	"github.com/omarmaarouf18/weft/kit/kv"
@@ -80,7 +81,7 @@ func TestDriversConfigureThenOpenThenCloseInReverse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Bus != memBus || s.KV == nil || s.ProvidedBy("bus") != "a" || s.ProvidedBy("kv") != "b" {
+	if bus.Unwrap(s.Bus) != memBus || s.KV == nil || s.ProvidedBy("bus") != "a" || s.ProvidedBy("kv") != "b" {
 		t.Fatalf("capabilities not installed: bus %T by %q, kv %T by %q", s.Bus, s.ProvidedBy("bus"), s.KV, s.ProvidedBy("kv"))
 	}
 	if s.PubSub == nil || s.Limits == nil || s.ProvidedBy("pubsub") != "" {
@@ -163,7 +164,7 @@ func TestNoBusDriverFallsBackToMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.Bus.(*bus.Memory); !ok || s.ProvidedBy("bus") != "" {
+	if _, ok := bus.Unwrap(s.Bus).(*bus.Memory); !ok || s.ProvidedBy("bus") != "" {
 		t.Fatalf("bus = %T by %q, want the in-memory fallback", s.Bus, s.ProvidedBy("bus"))
 	}
 }
@@ -214,7 +215,32 @@ func TestOutsideDevMissingCapabilitiesStayNil(t *testing.T) {
 	if s.KV != nil || s.PubSub != nil || s.Limits != nil {
 		t.Fatalf("outside dev, missing capabilities must stay nil: kv %T pubsub %T limits %T", s.KV, s.PubSub, s.Limits)
 	}
-	if _, ok := s.Bus.(*bus.Memory); !ok {
-		t.Fatalf("bus = %T, want the in-process fallback", s.Bus)
+	if _, ok := bus.Unwrap(s.Bus).(*bus.Memory); !ok {
+		t.Fatalf("bus = %T, want the in-process fallback", bus.Unwrap(s.Bus))
+	}
+}
+
+func TestTokenVerifierFromEnv(t *testing.T) {
+	k, _ := jwt.GenerateSigningKey("k1")
+	issuerKeys, _ := jwt.NewSigningKeys(k)
+	issuer, _ := jwt.New(jwt.Options{Keys: issuerKeys, Dev: true})
+	tok, _ := issuer.Issue(jwt.Subject{UserID: "u1"})
+
+	s := newTestService(t, map[string]string{"JWT_PUBLIC_KEYS": k.Public().String()})
+	v, err := s.TokenVerifier()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := v.Verify(context.Background(), tok); err != nil || c.UserID != "u1" {
+		t.Fatalf("Verify = %v, %v", c, err)
+	}
+	// Revocation goes through the service's kv store (the dev stand-in here).
+	if err := issuer.RevokeAllUserTokens(context.Background(), "u1"); err == nil {
+		t.Fatal("an issuer without a store must refuse to revoke")
+	}
+
+	s2 := newTestService(t, nil)
+	if _, err := s2.TokenVerifier(); err == nil || !strings.Contains(err.Error(), "JWT_PUBLIC_KEYS or JWT_JWKS_URL") {
+		t.Fatalf("missing keys: %v", err)
 	}
 }

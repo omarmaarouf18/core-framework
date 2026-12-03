@@ -120,11 +120,10 @@ func WithRegistry(r *obs.Registry) Option { return func(o *options) { o.registry
 func PublicListener() Option { return func(o *options) { o.public = true } }
 
 // BehindGateway declares that public traffic reaches this service only
-// through the API gateway. Outside dev it makes GATEWAY_SECRET and
-// INTERNAL_SERVICE_TOKEN mandatory, and it installs auth.GatewayOnly on every
-// route except /internal/ (guarded by the internal token instead) and the
-// probes. In dev without GATEWAY_SECRET the check is skipped so the service
-// can be called directly.
+// through the API gateway: every route except /internal/ (guarded with
+// ServicesOnly instead) and the probes must come from the certificate named
+// GATEWAY_IDENTITY (default "gateway"). In dev, without TLS, GATEWAY_SECRET
+// is checked when set, else the service can be called directly.
 func BehindGateway() Option { return func(o *options) { o.behindGW = true } }
 
 // WithLargeBodies lets requests under these path prefixes carry up to 10 MiB
@@ -144,12 +143,6 @@ func New(name string, opts ...Option) (*Service, error) {
 	cfg := LoadConfig(name, env)
 	var err error
 	if !cfg.Dev {
-		if o.behindGW && cfg.GatewaySecret == "" {
-			env.Check(errors.New("config: GATEWAY_SECRET is required outside dev"))
-		}
-		if o.behindGW && cfg.InternalToken == "" {
-			env.Check(errors.New("config: INTERNAL_SERVICE_TOKEN is required outside dev"))
-		}
 	}
 	var serverTLS *tls.Config
 	if o.public {
@@ -187,8 +180,11 @@ func New(name string, opts ...Option) (*Service, error) {
 		httpMetric: obs.NewHTTPMetrics(o.registry),
 	}
 
-	if o.behindGW && cfg.GatewaySecret != "" {
-		s.middleware = append(s.middleware, auth.GatewayOnly(cfg.GatewaySecret, "/internal/"))
+	if o.behindGW {
+		s.middleware = append(s.middleware, auth.FromGateway(auth.GatewayOptions{
+			Identity: cfg.GatewayIdentity, RequireCertificate: !cfg.Dev,
+			Secret: cfg.GatewaySecret, Skip: []string{"/internal/"},
+		}))
 	}
 
 	for _, d := range o.drivers {
@@ -203,6 +199,7 @@ func New(name string, opts ...Option) (*Service, error) {
 		s.Bus = bus.NewMemory()
 		logger.Warn("no driver provides the event bus: using the in-process bus (single instance, messages lost on restart)")
 	}
+	s.Bus = bus.Instrument(s.Bus, o.registry, name)
 	if cfg.Dev {
 		// Dev only: stand in for missing shared state so a service runs and
 		// tests with no infrastructure. Outside dev a missing capability
@@ -242,6 +239,7 @@ func (s *Service) GRPC() *grpcx.Server {
 	if s.grpcSrv == nil {
 		s.grpcSrv = grpcx.NewServer(grpcx.ServerOptions{
 			Service: s.Name, TLS: s.ServerTLS, InternalToken: s.Config.InternalToken,
+			RequireCertificate: !s.Config.Dev, DenyServices: []string{s.Config.GatewayIdentity},
 			Logger: s.Log, Registry: s.Metrics,
 		})
 	}

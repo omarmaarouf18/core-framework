@@ -9,15 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"github.com/omarmaarouf18/weft/kit/service"
+	"github.com/omarmaarouf18/weft/kit/testutil"
 )
 
-const secret = "0123456789abcdef0123456789abcdef"
-
 func TestOrdersEndToEnd(t *testing.T) {
-	env := map[string]string{"APP_ENV": "test", "JWT_SECRET": secret, "GATEWAY_SECRET": "gw-secret-gw-secret-gw-secret-0001", "INTERNAL_SERVICE_TOKEN": "internal-token-internal-token-01"}
+	tk := testutil.NewTokens(t)
+	env := map[string]string{"APP_ENV": "test", "JWT_PUBLIC_KEYS": tk.PublicKeys, "GATEWAY_SECRET": "gw-secret-gw-secret-gw-secret-0001", "INTERNAL_SERVICE_TOKEN": "internal-token-internal-token-01"}
 	s, err := service.New("orders", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()), service.BehindGateway())
 	if err != nil {
 		t.Fatal(err)
@@ -29,9 +28,7 @@ func TestOrdersEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 
-	m, _ := jwt.New(jwt.Options{Secret: secret, Dev: true})
-	alice, _ := m.Issue(jwt.Subject{UserID: "alice"})
-	bob, _ := m.Issue(jwt.Subject{UserID: "bob"})
+	alice, bob := tk.Token(t, "alice"), tk.Token(t, "bob")
 
 	do := func(method, path, token string, body any, hdr map[string]string) (*http.Response, map[string]any) {
 		var b bytes.Buffer

@@ -176,10 +176,7 @@ func TestClientReadsTargetURLFromEnv(t *testing.T) {
 }
 
 func TestBehindGateway(t *testing.T) {
-	_, err := New("orders", WithGetenv(envOf(map[string]string{"APP_ENV": "production"})), BehindGateway(), WithRegistry(obs.NewRegistry()))
-	if err == nil || !strings.Contains(err.Error(), "GATEWAY_SECRET is required") || !strings.Contains(err.Error(), "INTERNAL_SERVICE_TOKEN is required") {
-		t.Fatalf("production without gateway secrets: %v", err)
-	}
+	// Dev, no TLS: the shared secret stands in for the gateway's certificate.
 	s, err := New("orders", WithGetenv(envOf(map[string]string{
 		"APP_ENV": "test", "PORT": "0", "GATEWAY_SECRET": "gw-secret-gw-secret-gw-secret-0001",
 	})), BehindGateway(), WithRegistry(obs.NewRegistry()))
@@ -200,7 +197,7 @@ func TestBehindGateway(t *testing.T) {
 		t.Fatalf("through the gateway: %d", r.StatusCode)
 	}
 	if r, _ := get(t, base+"/internal/ping"); r.StatusCode != 200 {
-		t.Fatalf("/internal/ is guarded by the internal token, not the gateway: %d", r.StatusCode)
+		t.Fatalf("/internal/ is guarded by ServicesOnly, not by the gateway check: %d", r.StatusCode)
 	}
 	if r, _ := get(t, base+"/healthz"); r.StatusCode != 200 {
 		t.Fatalf("probes stay reachable: %d", r.StatusCode)

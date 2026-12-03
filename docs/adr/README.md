@@ -4,8 +4,10 @@
 |---|---|---|
 | [0001](0001-library-plus-ready-services.md) | Small building blocks are a library; big capabilities are ready services; business code is generated then owned | accepted |
 | [0002](0002-events-on-redis-streams.md) | Asynchronous events on Redis Streams consumer groups, at-least-once with dead letters | accepted |
-| [0003](0003-hs256-shared-secret-jwt.md) | HS256 access tokens with a shared secret, verified in every service | accepted, revisit |
+| [0003](0003-hs256-shared-secret-jwt.md) | HS256 access tokens with a shared secret, verified in every service | superseded by 0006 |
 | [0004](0004-production-is-the-default.md) | Only APP_ENV=local/test relaxes security; everything else is production | accepted |
 | [0005](0005-stack-neutral-core-and-drivers.md) | The core holds capability interfaces with memory implementations; databases, caches and brokers are driver modules | accepted |
+| [0006](0006-ed25519-tokens-with-key-rotation.md) | Ed25519 tokens: only the issuer signs, services verify with public keys or JWKS, key ids for rotation | accepted |
+| [0007](0007-service-identity-from-certificates.md) | Services identify each other by their mTLS certificates; per-route allow lists replace the shared token | accepted |
 
 New ADRs copy `0000-template.md`.

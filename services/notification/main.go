@@ -12,7 +12,7 @@
 //
 // Environment (in addition to the kit's):
 //
-//	JWT_SECRET      to verify user tokens (same as auth)
+//	JWT_PUBLIC_KEYS or JWT_JWKS_URL   to verify user tokens (see jwt.VerifierKeysFromEnv)
 //	WS_ORIGINS      browser origins allowed to open the WebSocket
 package main
 
@@ -91,12 +91,11 @@ func setup(s *service.Service, db *gomongo.Database) error {
 }
 
 func build(s *service.Service, db *gomongo.Database) (*Notifier, *jwt.Manager, error) {
-	secret := s.Env.Secret("JWT_SECRET")
 	origins := s.Env.List("WS_ORIGINS")
 	if err := s.Env.Err(); err != nil {
 		return nil, nil, err
 	}
-	jwtm, err := jwt.New(jwt.Options{Secret: secret, Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev, Logger: s.Log})
+	jwtm, err := s.TokenVerifier()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -120,7 +119,7 @@ func (n *Notifier) routes(s *service.Service, jwtm *jwt.Manager) {
 	s.Handle("POST /notifications/{id}/read", user(http.HandlerFunc(n.markRead)))
 	s.Handle("POST /notifications/read-all", user(http.HandlerFunc(n.markAll)))
 	s.Handle("GET /notifications/ws", wsUser(http.HandlerFunc(n.socket)))
-	s.Handle("POST /internal/notifications", auth.InternalOnly(s.Config.InternalToken)(http.HandlerFunc(n.internalSend)))
+	s.Handle("POST /internal/notifications", s.ServicesOnly()(http.HandlerFunc(n.internalSend)))
 }
 
 // deliver stores the notification and pushes it to the user's connections.

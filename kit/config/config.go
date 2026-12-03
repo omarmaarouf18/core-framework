@@ -6,6 +6,11 @@
 //	secret := env.Secret("JWT_SECRET")
 //	ttl := env.Duration("TOKEN_TTL", time.Hour)
 //	if err := env.Err(); err != nil { ... }
+//
+// Every variable can also come from a file: when NAME is unset and
+// NAME_FILE names a file, its content (without the trailing newline) is the
+// value. That is how Docker and Kubernetes secrets are mounted, and it keeps
+// secrets out of the process environment.
 package config
 
 import (
@@ -24,6 +29,7 @@ type Env struct {
 	get    func(string) string
 	appEnv string
 	errs   []error
+	files  map[string]string // NAME -> value read from NAME_FILE (read once)
 }
 
 // New builds an Env over getenv (os.Getenv, a map lookup in tests, ...).
@@ -31,7 +37,7 @@ func New(getenv func(string) string) *Env {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	e := &Env{get: getenv}
+	e := &Env{get: getenv, files: map[string]string{}}
 	e.appEnv = strings.ToLower(strings.TrimSpace(getenv("APP_ENV")))
 	if e.appEnv == "" {
 		e.appEnv = "production"
@@ -55,7 +61,31 @@ func (e *Env) AppEnv() string { return e.appEnv }
 // other value, including a typo, is treated as production.
 func (e *Env) Dev() bool { return e.appEnv == "local" || e.appEnv == "test" }
 
-func (e *Env) raw(name string) string { return strings.TrimSpace(e.get(name)) }
+// raw is the trimmed value of name, or the content of the file NAME_FILE
+// names. Setting both is an error (which one wins would be a guess); an
+// unreadable file is an error that names the variable, never the content.
+func (e *Env) raw(name string) string {
+	v := strings.TrimSpace(e.get(name))
+	path := strings.TrimSpace(e.get(name + "_FILE"))
+	if path == "" {
+		return v
+	}
+	if cached, ok := e.files[name]; ok {
+		return cached
+	}
+	e.files[name] = ""
+	if v != "" {
+		e.fail("config: set %s or %s_FILE, not both", name, name)
+		return ""
+	}
+	b, err := os.ReadFile(path) // #nosec G304 -- the path is the operator's own configuration
+	if err != nil {
+		e.fail("config: %s_FILE: cannot read the file", name)
+		return ""
+	}
+	e.files[name] = strings.TrimRight(string(b), "\r\n")
+	return e.files[name]
+}
 
 func (e *Env) fail(format string, args ...any) {
 	e.errs = append(e.errs, fmt.Errorf(format, args...))

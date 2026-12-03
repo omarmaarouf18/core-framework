@@ -4,23 +4,17 @@ package storage
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"os"
 	"regexp"
 	"strings"
 	"syscall"
 	"time"
 )
-
-const fileFormatVersion byte = 1
 
 var (
 	// ErrKeyExists indicates an attempt to upload with an existing storage key.
@@ -43,16 +37,11 @@ type Storage interface {
 	Delete(ctx context.Context, key string) error
 }
 
-// headerSize is the on-disk prefix before the ciphertext: version byte + nonce.
-func (l *LocalStorage) headerSize() int {
-	return 1 + l.aead.NonceSize()
-}
-
 // LocalStorage implements Storage using local disk with AES-256-GCM encryption at rest and os.Root containment.
 type LocalStorage struct {
 	baseDir string
 	root    *os.Root
-	aead    cipher.AEAD
+	ring    *keyring
 }
 
 var canonicalUUIDRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -113,48 +102,14 @@ func sweepStaleTempFiles(r *os.Root, maxAge time.Duration) {
 	}
 }
 
-func createDocAEAD(hexKey, appEnv string) (cipher.AEAD, error) {
-	relaxed := appEnv == "local" || appEnv == "test"
-
-	var keyBytes []byte
-	var err error
-
-	if hexKey == "" {
-		if !relaxed {
-			return nil, fmt.Errorf("storage: DOCUMENT_ENCRYPTION_KEY is required in environment: %q", appEnv)
-		}
-		// Ephemeral key allowed only in relaxed environments
-		keyBytes = make([]byte, 32)
-		if _, err := rand.Read(keyBytes); err != nil {
-			return nil, fmt.Errorf("storage: failed to generate ephemeral random key: %w", err)
-		}
-		log.Printf("WARNING: storage: DOCUMENT_ENCRYPTION_KEY not set; using ephemeral random key for %s", appEnv)
-	} else {
-		keyBytes, err = hex.DecodeString(hexKey)
-		if err != nil {
-			return nil, fmt.Errorf("storage: DOCUMENT_ENCRYPTION_KEY must be a valid hex string: %w", err)
-		}
-		if len(keyBytes) != 32 {
-			return nil, fmt.Errorf("storage: DOCUMENT_ENCRYPTION_KEY must be exactly 32 bytes (64 hex characters), got %d bytes", len(keyBytes))
-		}
-	}
-
-	block, err := aes.NewCipher(keyBytes)
-	if err != nil {
-		return nil, fmt.Errorf("storage: new cipher: %w", err)
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("storage: new GCM: %w", err)
-	}
-
-	return gcm, nil
-}
-
-// NewLocalStorage initializes a new LocalStorage with AES-256-GCM encryption at rest and os.Root containment.
+// NewLocalStorage initializes a new LocalStorage with AES-256-GCM encryption
+// at rest and os.Root containment. encKey is DOCUMENT_ENCRYPTION_KEY: one
+// 64-hex key, or a keyring "kid:hex,kid:hex" whose first key encrypts and
+// whose every key decrypts, plus optionally one key without an id for files
+// written before the keyring (see parseKeyring). Rotate by putting a new key
+// first, then Reencrypt the old files and drop the old key.
 func NewLocalStorage(baseDir, encKey, appEnv string) (*LocalStorage, error) {
-	aead, err := createDocAEAD(encKey, appEnv)
+	ring, err := parseKeyring(encKey, appEnv)
 	if err != nil {
 		return nil, fmt.Errorf("storage: failed to create encryption cipher: %w", err)
 	}
@@ -173,7 +128,7 @@ func NewLocalStorage(baseDir, encKey, appEnv string) (*LocalStorage, error) {
 	return &LocalStorage{
 		baseDir: baseDir,
 		root:    root,
-		aead:    aead,
+		ring:    ring,
 	}, nil
 }
 
@@ -222,46 +177,17 @@ func (l *LocalStorage) Upload(ctx context.Context, key string, reader io.Reader,
 		return fmt.Errorf("storage: directory traversal detected: %w", err)
 	}
 
-	// File format: [version=1][nonce 12][ciphertext+tag]. The plaintext is
-	// read into one buffer right after room for the header and sealed in
-	// place, so an upload holds about one copy of the file in memory.
-	hdr := l.headerSize()
-	buf := bytes.NewBuffer(make([]byte, hdr, hdr+bytes.MinRead))
-	if _, err := buf.ReadFrom(reader); err != nil {
-		return fmt.Errorf("storage: failed to read file content: %w", err)
+	ciphertext, err := l.seal(key, reader)
+	if err != nil {
+		return err
 	}
-	data := buf.Bytes()
-
-	nonce := data[1:hdr]
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return fmt.Errorf("storage: failed to generate nonce: %w", err)
-	}
-	data[0] = fileFormatVersion
-	aad := append([]byte{fileFormatVersion}, []byte(key)...)
-
-	ciphertext := l.aead.Seal(data[:hdr], nonce, data[hdr:], aad)
-
-	tmpFile, tmpName, err := l.createTemp()
+	tmpName, err := l.writeTemp(ciphertext)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = l.root.Remove(tmpName)
 	}()
-
-	if _, err := tmpFile.Write(ciphertext); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("storage: failed to write encrypted file: %w", err)
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("storage: failed to sync temporary file: %w", err)
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("storage: failed to close temporary file: %w", err)
-	}
 
 	if err := l.root.Link(tmpName, key); err != nil {
 		if errors.Is(err, os.ErrExist) || os.IsExist(err) {
@@ -276,6 +202,76 @@ func (l *LocalStorage) Upload(ctx context.Context, key string, reader io.Reader,
 		return fmt.Errorf("storage: failed to publish destination file: %w", err)
 	}
 
+	return nil
+}
+
+// seal reads the plaintext into one buffer right after room for the header
+// and seals it in place, so an upload holds about one copy in memory.
+func (l *LocalStorage) seal(key string, reader io.Reader) ([]byte, error) {
+	prefix, aead := l.ring.writeHeader()
+	hdr := len(prefix) + aead.NonceSize()
+	buf := bytes.NewBuffer(make([]byte, hdr, hdr+bytes.MinRead))
+	if _, err := buf.ReadFrom(reader); err != nil {
+		return nil, fmt.Errorf("storage: failed to read file content: %w", err)
+	}
+	data := buf.Bytes()
+	copy(data, prefix)
+	nonce := data[len(prefix):hdr]
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, fmt.Errorf("storage: failed to generate nonce: %w", err)
+	}
+	aad := append(append([]byte(nil), prefix...), key...)
+	return aead.Seal(data[:hdr], nonce, data[hdr:], aad), nil
+}
+
+// writeTemp writes data to a synced temporary file and returns its name.
+func (l *LocalStorage) writeTemp(data []byte) (string, error) {
+	tmpFile, tmpName, err := l.createTemp()
+	if err != nil {
+		return "", err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = l.root.Remove(tmpName)
+		return "", fmt.Errorf("storage: failed to write encrypted file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = l.root.Remove(tmpName)
+		return "", fmt.Errorf("storage: failed to sync temporary file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = l.root.Remove(tmpName)
+		return "", fmt.Errorf("storage: failed to close temporary file: %w", err)
+	}
+	return tmpName, nil
+}
+
+// Reencrypt rewrites the stored object with the active key (after a key
+// rotation), atomically: readers see the old or the new file, never a
+// partial one. Once every object written with an old key is re-encrypted,
+// that key can leave DOCUMENT_ENCRYPTION_KEY.
+func (l *LocalStorage) Reencrypt(ctx context.Context, key string) error {
+	rc, err := l.OpenFile(key)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ciphertext, err := l.seal(key, rc)
+	if err != nil {
+		return err
+	}
+	tmpName, err := l.writeTemp(ciphertext)
+	if err != nil {
+		return err
+	}
+	if err := l.root.Rename(tmpName, key); err != nil {
+		_ = l.root.Remove(tmpName)
+		return fmt.Errorf("storage: failed to replace %s: %w", key, err)
+	}
 	return nil
 }
 
@@ -297,22 +293,16 @@ func (l *LocalStorage) OpenFile(key string) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("storage: failed to open file %s: %w", key, err)
 	}
 
-	nonceSize := l.aead.NonceSize()
-	if len(data) < 1+nonceSize {
-		return nil, fmt.Errorf("storage: file %s is too short to contain valid header", key)
+	prefix, aead, hdr, err := l.ring.readHeader(data)
+	if err != nil {
+		return nil, fmt.Errorf("storage: file %s: %w", key, err)
 	}
-
-	version := data[0]
-	if version != fileFormatVersion {
-		return nil, fmt.Errorf("storage: unsupported file format version %d", version)
-	}
-
-	nonce, ciphertext := data[1:1+nonceSize], data[1+nonceSize:]
-	aad := append([]byte{version}, []byte(key)...)
+	nonce, ciphertext := data[len(prefix):hdr], data[hdr:]
+	aad := append(append([]byte(nil), prefix...), key...)
 	// Decrypt in place (ciphertext[:0]): the format is one AES-GCM seal over
 	// the whole file, so the plaintext is authenticated only after all of it
 	// is read; holding one buffer instead of two halves the peak memory.
-	plaintext, err := l.aead.Open(ciphertext[:0], nonce, ciphertext, aad)
+	plaintext, err := aead.Open(ciphertext[:0], nonce, ciphertext, aad)
 	if err != nil {
 		return nil, fmt.Errorf("storage: failed to decrypt file %s: %w", key, err)
 	}
@@ -340,7 +330,11 @@ func (l *LocalStorage) Size(key string) (int64, error) {
 	if !info.Mode().IsRegular() {
 		return 0, fmt.Errorf("storage: %s is not a regular file", key)
 	}
-	size := info.Size() - int64(l.headerSize()+l.aead.Overhead())
+	hdr, overhead, err := l.headerOf(key)
+	if err != nil {
+		return 0, err
+	}
+	size := info.Size() - int64(hdr+overhead)
 	if size < 0 {
 		return 0, fmt.Errorf("storage: file %s is too short to contain valid header", key)
 	}
@@ -381,4 +375,21 @@ func (l *LocalStorage) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("storage: failed to delete file %s: %w", key, err)
 	}
 	return nil
+}
+
+// headerOf reads only the header of key's file: its length and the cipher
+// overhead, so Size needs no decryption.
+func (l *LocalStorage) headerOf(key string) (int, int, error) {
+	f, err := l.root.Open(key)
+	if err != nil {
+		return 0, 0, fmt.Errorf("storage: failed to open file %s: %w", key, err)
+	}
+	defer f.Close()
+	head := make([]byte, 2+255+32)
+	n, _ := io.ReadFull(f, head)
+	_, aead, hdr, err := l.ring.readHeader(head[:n])
+	if err != nil {
+		return 0, 0, fmt.Errorf("storage: file %s: %w", key, err)
+	}
+	return hdr, aead.Overhead(), nil
 }

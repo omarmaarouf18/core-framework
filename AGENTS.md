@@ -41,30 +41,33 @@ If a doc and the code disagree, **stop and ask** rather than guessing which one 
    limits, lockouts). Never "skip the check when the store is down".
 3. **mTLS between services outside dev** on every listener and outbound call (`tlsx.ServerConfig`,
    `tlsx.ClientConfig`). Only the gateway's public listener is exempt (`service.PublicListener`).
-4. **Two trust headers, never mixed:** `X-Gateway-Secret` (added by the gateway) and
-   `X-Internal-Token` (service to service, stripped by the gateway). `/internal/` routes are never
-   reachable through the gateway.
-5. **Errors to clients are sanitized** with `httpx.WriteSafeError`. No backend error text, stack, query
+4. **Callers are identified by their mTLS certificate** (ADR 0007): internal routes use
+   `s.ServicesOnly(...)` with the narrowest allow list, public routes accept only the gateway's
+   certificate (`BehindGateway`). `/internal/` routes are never reachable through the gateway. The
+   shared `X-Gateway-Secret` / `X-Internal-Token` exist for dev and legacy systems only.
+5. **Only the token issuer holds a signing key** (ADR 0006). Services verify with public keys
+   (`s.TokenVerifier()`); never add a shared signing secret outside the explicit legacy mode.
+6. **Errors to clients are sanitized** with `httpx.WriteSafeError`. No backend error text, stack, query
    or secret reaches a response or a log line unredacted.
-6. **Secrets never appear** in errors, logs, tests' fixtures that look real, or commits. Test secrets are
+7. **Secrets never appear** in errors, logs, tests' fixtures that look real, or commits. Test secrets are
    obviously fake (`0123456789abcdef...`).
 
 ### 3.2 Code
-7. Library code in `kit/` is instance-based: no package-level mutable state, no `init()` side effects,
+8. Library code in `kit/` is instance-based: no package-level mutable state, no `init()` side effects,
    no reading `os.Getenv` outside `config` and `service`.
-8. Every exported identifier has a doc comment that says **why** and gives units, defaults and failure
+9. Every exported identifier has a doc comment that says **why** and gives units, defaults and failure
    behaviour.
-9. New dependencies need a sentence of justification in the commit message; prefer the standard library.
-10. Every behaviour change has a test. Bugs get a regression test that fails before the fix.
-11. Bus handlers are idempotent; HTTP handlers check ownership and answer 404 (not 403) for other
+10. New dependencies need a sentence of justification in the commit message; prefer the standard library.
+11. Every behaviour change has a test. Bugs get a regression test that fails before the fix.
+12. Bus handlers are idempotent; HTTP handlers check ownership and answer 404 (not 403) for other
     users' resources.
-12. `services/*` and `examples/*` use the kit; they never copy kit code.
-13. `kit` never imports an infrastructure client (database, cache, broker): it declares a capability
+13. `services/*` and `examples/*` use the kit; they never copy kit code.
+14. `kit` never imports an infrastructure client (database, cache, broker): it declares a capability
     interface and drivers implement it (ADR 0005). Every implementation, memory included, passes the
     capability's conformance suite (`bustest`, `kvtest`, `pubsubtest`, `ratelimittest`).
 
 ### 3.3 Compatibility
-14. `kit` and every driver are versioned together (`kit/vX.Y.Z`, `drivers/<name>/vX.Y.Z`). Breaking an
+15. `kit` and every driver are versioned together (`kit/vX.Y.Z`, `drivers/<name>/vX.Y.Z`). Breaking an
     exported API needs a minor bump before v1 and a CHANGELOG entry under "Breaking".
 
 ## 4. Repo map

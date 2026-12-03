@@ -25,7 +25,8 @@
 //
 // Environment (in addition to the kit's):
 //
-//	JWT_SECRET                 shared with auth-service
+//	JWT_ALGORITHM=HS256, JWT_SECRET   saas-core's auth-service still signs HS256 (legacy
+//	                           mode, explicit); with Ed25519 use JWT_PUBLIC_KEYS or JWT_JWKS_URL
 //	AUTH_SERVICE_URL, USER_SERVICE_URL, NOTIFICATION_SERVICE_URL
 //	ALLOWED_ORIGIN             browser origins allowed to open the WebSocket (comma-separated)
 //	STORAGE_BASE_DIR           attachment directory (default ./data/attachments)
@@ -44,7 +45,6 @@ import (
 	"time"
 
 	"github.com/omarmaarouf18/weft/kit/auth"
-	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/httpx"
 	"github.com/omarmaarouf18/weft/kit/ratelimit"
 	"github.com/omarmaarouf18/weft/kit/service"
@@ -103,7 +103,7 @@ func openStorage(s *service.Service) (storage.Storage, error) {
 
 func wire(s *service.Service, d deps) error {
 	env := s.Env
-	secret := env.Secret("JWT_SECRET")
+	secret := env.OptionalSecret("JWT_SECRET") // legacy token key; also the last signing fallback
 	signing := env.OptionalSecret("ATTACHMENT_SIGNING_SECRET")
 	if signing == "" {
 		signing = env.OptionalSecret("DOCUMENT_SIGNING_SECRET")
@@ -111,11 +111,14 @@ func wire(s *service.Service, d deps) error {
 	if signing == "" {
 		signing = secret
 	}
+	if signing == "" {
+		env.Check(errors.New("config: ATTACHMENT_SIGNING_SECRET is required (attachment links are signed with it)"))
+	}
 	origins := env.List("ALLOWED_ORIGIN")
 	if err := env.Err(); err != nil {
 		return err
 	}
-	jwtm, err := jwt.New(jwt.Options{Secret: secret, Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev, Logger: s.Log})
+	jwtm, err := s.TokenVerifier()
 	if err != nil {
 		return err
 	}
@@ -159,6 +162,9 @@ func wire(s *service.Service, d deps) error {
 	att := &Attachments{chat: chat, files: d.files, signer: newURLSigner(signing),
 		baseURL: env.String("STORAGE_BASE_URL", "/api/v1"), ttl: 24 * time.Hour}
 
+	// saas-core's callers authenticate with the shared internal token; they
+	// also present certificates, but the port keeps the original contract
+	// until saas-core's certificate names are agreed (see docs/ports).
 	internal := auth.InternalOnly(s.Config.InternalToken)
 	in := func(f http.HandlerFunc) http.Handler { return internal(f) }
 

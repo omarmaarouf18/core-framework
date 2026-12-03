@@ -39,12 +39,17 @@ The service is yours from now on: rename, extend, delete.
 ## 3. Run it on its own
 
 In dev nothing external is needed: missing capabilities fall back to in-process implementations and
-the store falls back to memory.
+the store falls back to memory. The service verifies end-user tokens, so it needs the issuer's
+public key: generate a key pair once (`weft keys`) and give it the public half.
 
 ```sh
-APP_ENV=local JWT_SECRET=dev-only-secret-0123456789abcdef PORT=8081 go run ./services/billing
+go run ./tools/weft keys > dev-keys.env     # JWT_SIGNING_KEYS (secret) and JWT_PUBLIC_KEYS
+export $(grep '^JWT_PUBLIC_KEYS=' dev-keys.env)
+APP_ENV=local PORT=8081 go run ./services/billing
 curl localhost:8081/healthz
 ```
+
+In the full stack (step 6) services fetch the keys from the auth service instead (`JWT_JWKS_URL`).
 
 Point it at real infrastructure by setting the drivers' variables (`REDIS_URI`, `MONGO_URI`; see
 [Configuration](configuration.md)).
@@ -59,8 +64,11 @@ s.Publish(ctx, "invoices.paid", InvoicePaid{ID: id}, bus.WithKey(id))
 bus.SubscribeJSON(s.Context(), s.Bus, "orders.created", s.Name,
     func(ctx context.Context, ev OrderCreated, m bus.Message) error { return bill(ctx, ev) })
 
-// Call another service over mTLS with the internal token (reads PAYMENTS_URL).
+// Call another service over mutual TLS (reads PAYMENTS_URL).
 payments, err := s.Client("payments")
+
+// A route only the billing and orders services may call (identified by their certificates).
+s.Handle("POST /internal/invoices", s.ServicesOnly("billing", "orders")(createInvoice))
 
 // Limit an endpoint per client IP, shared by every instance.
 limiter := ratelimit.NewRateLimiter(s.Limits, 30, time.Minute, "billing:ip")
@@ -72,15 +80,17 @@ hub := ws.NewHub(ws.Options{PubSub: s.PubSub, AllowedOrigins: origins})
 ## 5. Test it
 
 Build the service with `APP_ENV=test` and serve its handler; the in-process capabilities make tests
-fast and hermetic:
+fast and hermetic. `testutil.NewTokens` is a throwaway token issuer:
 
 ```go
-env := map[string]string{"APP_ENV": "test", "JWT_SECRET": testSecret}
+tk := testutil.NewTokens(t)
+env := map[string]string{"APP_ENV": "test", "JWT_PUBLIC_KEYS": tk.PublicKeys}
 s, err := service.New("billing", service.WithGetenv(func(k string) string { return env[k] }),
     service.WithRegistry(obs.NewRegistry()))
 // ...
 if err := setup(s, nil); err != nil { t.Fatal(err) }
 srv := httptest.NewServer(s.Handler())
+alice := tk.Token(t, "alice") // Authorization: Bearer <alice>
 ```
 
 Test your MongoDB store against a real server when `TEST_MONGO_URI` is set (CI provides one), and the

@@ -1,6 +1,6 @@
 # 0003: HS256 shared-secret access tokens
 
-- Status: accepted, revisit when the fleet grows
+- Status: superseded by 0006
 - Date: 2026-12-03
 
 ## Context

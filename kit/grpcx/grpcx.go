@@ -18,11 +18,13 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/omarmaarouf18/weft/kit/httpx"
 	"github.com/omarmaarouf18/weft/kit/obs"
+	"github.com/omarmaarouf18/weft/kit/tlsx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -35,6 +37,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -49,8 +52,17 @@ type ServerOptions struct {
 	Service string
 	// TLS from tlsx.ServerConfig; nil serves plaintext (dev only).
 	TLS *tls.Config
+	// AllowServices lists the services (certificate names, see
+	// tlsx.PeerName) that may call; empty means any verified peer except
+	// those in DenyServices.
+	AllowServices []string
+	DenyServices  []string
+	// RequireCertificate refuses peers without a verified client
+	// certificate (outside dev).
+	RequireCertificate bool
 	// InternalToken, when set, is required in the x-internal-token metadata
-	// of every call except the health service.
+	// of calls from peers without a certificate (dev). The health service is
+	// always open.
 	InternalToken string
 	Logger        *slog.Logger
 	Registry      *obs.Registry
@@ -106,7 +118,19 @@ type interceptors struct {
 }
 
 func (ic *interceptors) authorize(ctx context.Context, method string) error {
-	if ic.o.InternalToken == "" || strings.HasPrefix(method, "/grpc.health.v1.Health/") {
+	if strings.HasPrefix(method, "/grpc.health.v1.Health/") {
+		return nil
+	}
+	if name := peerName(ctx); name != "" {
+		if slices.Contains(ic.o.AllowServices, name) || (len(ic.o.AllowServices) == 0 && !slices.Contains(ic.o.DenyServices, name)) {
+			return nil
+		}
+		return status.Error(grpccodes.PermissionDenied, "permission denied")
+	}
+	if ic.o.RequireCertificate {
+		return status.Error(grpccodes.Unauthenticated, "unauthenticated")
+	}
+	if ic.o.InternalToken == "" {
 		return nil
 	}
 	md, _ := metadata.FromIncomingContext(ctx)
@@ -304,4 +328,17 @@ func first(md metadata.MD, key string) string {
 		return v[0]
 	}
 	return ""
+}
+
+// peerName is the caller's verified certificate name, or "".
+func peerName(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return ""
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return ""
+	}
+	return tlsx.PeerName(&info.State)
 }

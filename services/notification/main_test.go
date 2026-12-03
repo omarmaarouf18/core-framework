@@ -11,16 +11,16 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"github.com/omarmaarouf18/weft/kit/service"
+	"github.com/omarmaarouf18/weft/kit/testutil"
 )
 
-const secret = "0123456789abcdef0123456789abcdef"
 const internalTok = "internal-token-internal-token-001"
 
 func TestInboxLivePushAndBus(t *testing.T) {
-	env := map[string]string{"APP_ENV": "test", "JWT_SECRET": secret, "INTERNAL_SERVICE_TOKEN": internalTok}
+	tk := testutil.NewTokens(t)
+	env := map[string]string{"APP_ENV": "test", "JWT_PUBLIC_KEYS": tk.PublicKeys, "INTERNAL_SERVICE_TOKEN": internalTok}
 	s, err := service.New("notification", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
 	if err != nil {
 		t.Fatal(err)
@@ -32,9 +32,7 @@ func TestInboxLivePushAndBus(t *testing.T) {
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 
-	m, _ := jwt.New(jwt.Options{Secret: secret, Dev: true})
-	alice, _ := m.Issue(jwt.Subject{UserID: "alice"})
-	bob, _ := m.Issue(jwt.Subject{UserID: "bob"})
+	alice, bob := tk.Token(t, "alice"), tk.Token(t, "bob")
 
 	do := func(method, path, token string, body any, hdr ...string) (int, map[string]any) {
 		var b bytes.Buffer
