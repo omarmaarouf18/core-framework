@@ -1,0 +1,112 @@
+# Getting started
+
+You need Go (the version in `tools/versions.env`) and, to run the whole stack, Docker with Compose.
+
+## 1. Generate a service
+
+From the repository root:
+
+```sh
+go run ./tools/weft new service billing
+```
+
+This creates `services/billing` with routes, a store, events in both directions and a passing test,
+adds the service to `deploy/docker-compose.yml`, and routes `/billing/` through the gateway.
+
+```sh
+go test ./services/billing/...
+```
+
+## 2. Read what was generated
+
+```go
+func main() {
+    db := mongo.New(mongo.Required())
+    service.Main("billing", func(s *service.Service) error { return setup(s, db.Database()) },
+        service.BehindGateway(), service.With(redis.New(redis.Required()), db))
+}
+```
+
+* `main` is the only place that names infrastructure. The drivers (`redis`, `mongo`) connect at
+  start-up; `Required()` makes their settings mandatory outside dev.
+* `setup` registers routes and consumers. It receives the database handle (nil when MongoDB is not
+  configured in dev) and uses the service's capabilities: `s.Bus` for events, `s.KV` for token
+  revocation, `s.PubSub` for revocation notices.
+* The store is an interface with a MongoDB implementation and an in-memory twin. Keep queries there.
+
+The service is yours from now on: rename, extend, delete.
+
+## 3. Run it on its own
+
+In dev nothing external is needed: missing capabilities fall back to in-process implementations and
+the store falls back to memory.
+
+```sh
+APP_ENV=local JWT_SECRET=dev-only-secret-0123456789abcdef PORT=8081 go run ./services/billing
+curl localhost:8081/healthz
+```
+
+Point it at real infrastructure by setting the drivers' variables (`REDIS_URI`, `MONGO_URI`; see
+[Configuration](configuration.md)).
+
+## 4. Use the building blocks
+
+```go
+// Publish an event (durable, at least once to every consumer group).
+s.Publish(ctx, "invoices.paid", InvoicePaid{ID: id}, bus.WithKey(id))
+
+// Consume one; every instance of this service shares the work. Handlers must be idempotent.
+bus.SubscribeJSON(s.Context(), s.Bus, "orders.created", s.Name,
+    func(ctx context.Context, ev OrderCreated, m bus.Message) error { return bill(ctx, ev) })
+
+// Call another service over mTLS with the internal token (reads PAYMENTS_URL).
+payments, err := s.Client("payments")
+
+// Limit an endpoint per client IP, shared by every instance.
+limiter := ratelimit.NewRateLimiter(s.Limits, 30, time.Minute, "billing:ip")
+
+// Push to connected users on any instance.
+hub := ws.NewHub(ws.Options{PubSub: s.PubSub, AllowedOrigins: origins})
+```
+
+## 5. Test it
+
+Build the service with `APP_ENV=test` and serve its handler; the in-process capabilities make tests
+fast and hermetic:
+
+```go
+env := map[string]string{"APP_ENV": "test", "JWT_SECRET": testSecret}
+s, err := service.New("billing", service.WithGetenv(func(k string) string { return env[k] }),
+    service.WithRegistry(obs.NewRegistry()))
+// ...
+if err := setup(s, nil); err != nil { t.Fatal(err) }
+srv := httptest.NewServer(s.Handler())
+```
+
+Test your MongoDB store against a real server when `TEST_MONGO_URI` is set (CI provides one), and the
+in-memory twin always, with the same assertions.
+
+## 6. Run the whole stack
+
+```sh
+cp deploy/.env.example deploy/.env
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env up --build
+bash scripts/smoke.sh   # signs in through the gateway end to end
+```
+
+## 7. Go to production
+
+Set `APP_ENV=production` (or leave it unset), provide the mTLS files and real secrets, configure every
+`Required` driver, and walk the [production checklist](OPERATIONS.md#production-checklist). A
+misconfigured service refuses to start and lists every problem.
+
+## Using weft from another repository
+
+The kit and each driver are Go modules:
+
+```sh
+go get github.com/omarmaarouf18/weft/kit@<version>
+go get github.com/omarmaarouf18/weft/drivers/redis@<version>   # only the drivers you use
+```
+
+Releases tag them together (`kit/vX.Y.Z`, `drivers/<name>/vX.Y.Z`).

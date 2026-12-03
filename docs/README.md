@@ -1,0 +1,24 @@
+# weft documentation
+
+| Start here | |
+|---|---|
+| [Getting started](getting-started.md) | Generate, run and test a service; run the stack |
+
+| Concepts | |
+|---|---|
+| [Architecture](ARCHITECTURE.md) | Layers, a service's life, rules, communication, observability |
+| [Capabilities and drivers](drivers.md) | Bus, kv, pub/sub, rate limits; choosing, combining and writing drivers |
+| [Security](SECURITY.md) | Trust boundaries, tokens, transport, fail-closed rules |
+
+| Reference | |
+|---|---|
+| [Configuration](configuration.md) | Every environment variable: core, drivers, ready services |
+| [Operations](OPERATIONS.md) | Ports, probes, metrics, logs, production checklist |
+| [Decisions](adr/README.md) | Why things are the way they are |
+| Package documentation | `go doc github.com/omarmaarouf18/weft/kit/<package>` |
+
+| Working on weft | |
+|---|---|
+| [Contributing](../CONTRIBUTING.md) | Setup and the commit path |
+| [Workflow](WORKFLOW.md) | Branches, the gate, releases |
+| [CI/CD and hooks](CI_CD_AND_HOOKS.md) | Stages, workflows, hooks |

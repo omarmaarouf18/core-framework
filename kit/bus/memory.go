@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// Memory is an in-process Bus with the same delivery semantics as Redis
-// (per-group fan-out, retries, dead letters). Messages are lost when the
-// process exits, so it is meant for dev and tests only.
+// Memory is an in-process Bus with the delivery semantics every Bus shares
+// (per-group fan-out, retries, dead letters; see bustest). Messages are lost
+// when the process exits, so it serves dev, tests and single instances.
 type Memory struct {
 	mu     sync.Mutex
 	seq    atomic.Int64
@@ -147,7 +147,7 @@ func (b *Memory) deliver(ctx context.Context, topic, group string, g *memGroup, 
 		b.mu.Unlock()
 		return
 	}
-	// Redeliver after the claim timeout, like Redis does.
+	// Redeliver after the claim timeout, as durable buses do.
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()

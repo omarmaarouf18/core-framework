@@ -4,7 +4,7 @@
 //   - sets X-Forwarded-For to the real client address (trusting it only
 //     from TRUSTED_PROXIES)
 //   - refuses /internal/ paths, which are for service-to-service calls only
-//   - rate limits per client IP (Redis)
+//   - rate limits per client IP, shared by every instance (ratelimit.Store)
 //   - answers CORS for CORS_ORIGINS
 //   - streams responses (SSE) and passes WebSocket upgrades through
 //
