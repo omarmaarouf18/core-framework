@@ -1,5 +1,0 @@
-# CLAUDE.md
-
-All project rules and context live in **AGENTS.md** (shared by every AI model working in this repo). Edit that file, not this one.
-
-@AGENTS.md

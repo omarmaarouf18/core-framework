@@ -1,8 +1,7 @@
 # AGENTS.md — rules for AI coding agents
 
-> **Canonical** instruction file for every AI model working in this repo (Claude, Gemini, Codex, Cursor...).
-> `CLAUDE.md` and `GEMINI.md` only point here. Edit this file, never those. Any new agent file
-> (`CODEX.md`, `.cursorrules`, ...) must be a short pointer to this file, never a copy.
+> The only instruction file for AI agents in this repo. Do not add per-tool copies (`CLAUDE.md`,
+> `GEMINI.md`, `.cursorrules`, ...).
 > Humans: this is also the fastest onboarding read.
 
 ## 1. What this project is
