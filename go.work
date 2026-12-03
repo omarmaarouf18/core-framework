@@ -3,6 +3,8 @@ go 1.26.0
 toolchain go1.26.11
 
 use (
+	./drivers/mongo
+	./drivers/redis
 	./examples/orders
 	./ports/saas-chat
 	./kit

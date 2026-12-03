@@ -1,8 +1,11 @@
-// Package jwt issues and verifies HS256 access tokens with Redis-backed
-// revocation (single token, whole session, or every token of a user).
+// Package jwt issues and verifies HS256 access tokens with revocation of a
+// single token, a whole session, or every token of a user. Revocation
+// markers live in a kv.Store shared by every service (a driver's, such as
+// drivers/redis), and each session or user revocation is announced on a
+// pubsub.Publisher so long-lived connections can be closed.
 //
-// Revocation checks fail closed: if Redis cannot be reached (after one quick
-// retry for a transient blip) the token is rejected.
+// Revocation checks fail closed: if the store cannot be reached (after one
+// quick retry for a transient blip) the token is rejected.
 package jwt
 
 import (
@@ -17,7 +20,8 @@ import (
 	"time"
 
 	gojwt "github.com/golang-jwt/jwt/v5"
-	"github.com/redis/go-redis/v9"
+	"github.com/omarmaarouf18/weft/kit/kv"
+	"github.com/omarmaarouf18/weft/kit/pubsub"
 )
 
 var (
@@ -25,7 +29,8 @@ var (
 	ErrExpiredToken   = errors.New("jwt: token has expired")
 	ErrTokenRevoked   = errors.New("jwt: token has been revoked")
 	ErrSessionRevoked = errors.New("jwt: session has been revoked")
-	ErrNoRedis        = errors.New("jwt: redis client not configured")
+	// ErrNoStore: revocation needs a kv.Store outside dev.
+	ErrNoStore = errors.New("jwt: revocation store not configured")
 )
 
 // Access-token lifetime bounds. MaxAccessTTL must stay at or below the TTL of
@@ -68,18 +73,21 @@ type Subject struct {
 type Options struct {
 	// Secret is the HMAC key (required; strength is checked by config.Env.Secret).
 	Secret string
-	// Redis backs revocation. Required unless Dev is set.
-	Redis *redis.Client
+	// Store holds the revocation markers. Required unless Dev is set; every
+	// service verifying tokens must share it.
+	Store kv.Store
 	// AccessTTL defaults to DefaultAccessTTL and must be within
 	// [MinAccessTTL, MaxAccessTTL].
 	AccessTTL time.Duration
 	// Issuer, when set, is written to and required in the iss claim.
 	Issuer string
-	// Dev allows running without Redis (revocation checks are skipped).
+	// Dev allows running without a Store (revocation checks are skipped).
 	Dev bool
-	// EventsChannel receives a JSON notice on every session/user revocation
-	// so long-lived connections (SSE, websockets) can be closed. Default
-	// "account:events"; "-" disables publishing.
+	// Events receives a JSON notice on EventsChannel on every session or
+	// user revocation, so long-lived connections (SSE, WebSockets; see
+	// ws.Options.AccountEvents) can be closed. Nil publishes nothing.
+	Events pubsub.Publisher
+	// EventsChannel defaults to "account:events"; "-" disables publishing.
 	EventsChannel string
 	Logger        *slog.Logger
 }
@@ -87,7 +95,8 @@ type Options struct {
 // Manager issues, verifies and revokes tokens.
 type Manager struct {
 	secret  []byte
-	rdb     *redis.Client
+	store   kv.Store
+	events  pubsub.Publisher
 	ttl     time.Duration
 	issuer  string
 	dev     bool
@@ -102,8 +111,8 @@ func New(o Options) (*Manager, error) {
 	if o.Secret == "" {
 		return nil, errors.New("jwt: secret is required")
 	}
-	if o.Redis == nil && !o.Dev {
-		return nil, fmt.Errorf("%w (required outside dev for revocation)", ErrNoRedis)
+	if o.Store == nil && !o.Dev {
+		return nil, fmt.Errorf("%w (required outside dev)", ErrNoStore)
 	}
 	ttl := o.AccessTTL
 	if ttl == 0 {
@@ -121,7 +130,7 @@ func New(o Options) (*Manager, error) {
 		lg = slog.Default()
 	}
 	return &Manager{
-		secret: []byte(o.Secret), rdb: o.Redis, ttl: ttl, issuer: o.Issuer, dev: o.Dev,
+		secret: []byte(o.Secret), store: o.Store, events: o.Events, ttl: ttl, issuer: o.Issuer, dev: o.Dev,
 		channel: ch, log: lg, health: newBlipTracker(), now: time.Now,
 	}, nil
 }
@@ -196,46 +205,45 @@ func (m *Manager) Verify(ctx context.Context, token string) (*Claims, error) {
 
 // CheckRevocation applies the three revocation markers: the token id
 // denylist, the session denylist, and the per-user "invalidated before"
-// timestamp. It fails closed when Redis is unreachable.
+// timestamp. It fails closed when the store is unreachable.
 func (m *Manager) CheckRevocation(ctx context.Context, c *Claims) error {
 	if c == nil {
 		return ErrInvalidToken
 	}
-	if m.rdb == nil {
+	if m.store == nil {
 		if m.dev {
 			return nil
 		}
-		return ErrNoRedis
+		return ErrNoStore
 	}
 	if c.ID != "" {
-		n, err := lookup(ctx, m, "token denylist", func(ctx context.Context) (int64, error) {
-			return m.rdb.Exists(ctx, keyDenylist+c.ID).Result()
+		found, err := lookup(ctx, m, "token denylist", func(ctx context.Context) (bool, error) {
+			_, ok, err := m.store.Get(ctx, keyDenylist+c.ID)
+			return ok, err
 		})
 		if err != nil {
 			return err
 		}
-		if n > 0 {
+		if found {
 			return ErrTokenRevoked
 		}
 	}
 	if c.SID != "" {
-		n, err := lookup(ctx, m, "session denylist", func(ctx context.Context) (int64, error) {
-			return m.rdb.Exists(ctx, keySession+c.SID).Result()
+		found, err := lookup(ctx, m, "session denylist", func(ctx context.Context) (bool, error) {
+			_, ok, err := m.store.Get(ctx, keySession+c.SID)
+			return ok, err
 		})
 		if err != nil {
 			return err
 		}
-		if n > 0 {
+		if found {
 			return ErrSessionRevoked
 		}
 	}
 	if c.UserID != "" {
 		v, err := lookup(ctx, m, "user invalidation", func(ctx context.Context) (string, error) {
-			s, err := m.rdb.Get(ctx, keyUserBefore+c.UserID).Result()
-			if errors.Is(err, redis.Nil) {
-				return "", nil
-			}
-			return s, err
+			b, _, err := m.store.Get(ctx, keyUserBefore+c.UserID)
+			return string(b), err
 		})
 		if err != nil {
 			return err
@@ -274,8 +282,8 @@ func (m *Manager) RevokeToken(ctx context.Context, token string) error {
 	if c == nil || c.ID == "" {
 		return ErrInvalidToken
 	}
-	if m.rdb == nil {
-		return ErrNoRedis
+	if m.store == nil {
+		return ErrNoStore
 	}
 	if c.ExpiresAt == nil {
 		return nil
@@ -284,7 +292,7 @@ func (m *Manager) RevokeToken(ctx context.Context, token string) error {
 	if ttl <= 0 {
 		return nil
 	}
-	if err := m.rdb.Set(ctx, keyDenylist+c.ID, "1", ttl).Err(); err != nil {
+	if err := m.store.Set(ctx, keyDenylist+c.ID, []byte("1"), ttl); err != nil {
 		return fmt.Errorf("jwt: revoke token: %w", err)
 	}
 	return nil
@@ -295,10 +303,10 @@ func (m *Manager) RevokeSession(ctx context.Context, sid string) error {
 	if sid == "" {
 		return errors.New("jwt: missing sid")
 	}
-	if m.rdb == nil {
-		return ErrNoRedis
+	if m.store == nil {
+		return ErrNoStore
 	}
-	if err := m.rdb.Set(ctx, keySession+sid, "1", MaxAccessTTL+RefreshWindow).Err(); err != nil {
+	if err := m.store.Set(ctx, keySession+sid, []byte("1"), MaxAccessTTL+RefreshWindow); err != nil {
 		return fmt.Errorf("jwt: revoke session: %w", err)
 	}
 	m.publish(ctx, fmt.Sprintf(`{"action":"SESSION_REVOKED","sid":%q}`, sid))
@@ -312,11 +320,11 @@ func (m *Manager) RevokeAllUserTokens(ctx context.Context, userID string) error 
 	if userID == "" {
 		return errors.New("jwt: missing user id")
 	}
-	if m.rdb == nil {
-		return ErrNoRedis
+	if m.store == nil {
+		return ErrNoStore
 	}
 	ts := m.now().Unix()
-	if err := m.rdb.Set(ctx, keyUserBefore+userID, strconv.FormatInt(ts, 10), MaxAccessTTL+RefreshWindow).Err(); err != nil {
+	if err := m.store.Set(ctx, keyUserBefore+userID, []byte(strconv.FormatInt(ts, 10)), MaxAccessTTL+RefreshWindow); err != nil {
 		return fmt.Errorf("jwt: revoke user tokens: %w", err)
 	}
 	m.publish(ctx, fmt.Sprintf(`{"action":"ACCOUNT_SUSPENDED","user_id":%q}`, userID))
@@ -330,15 +338,15 @@ func (m *Manager) RevokeAllUserTokens(ctx context.Context, userID string) error 
 }
 
 func (m *Manager) publish(ctx context.Context, payload string) {
-	if m.channel == "-" {
+	if m.events == nil || m.channel == "-" {
 		return
 	}
-	if err := m.rdb.Publish(ctx, m.channel, payload).Err(); err != nil {
+	if err := m.events.Publish(ctx, m.channel, []byte(payload)); err != nil {
 		m.log.Warn("jwt: publishing revocation event failed", slog.String("error", err.Error()))
 	}
 }
 
-// lookup runs one Redis read with a 2 s bound, retrying once (500 ms) when
+// lookup runs one store read with a 2 s bound, retrying once (500 ms) when
 // the failure looks like a short blip. Any remaining error fails closed.
 func lookup[T any](ctx context.Context, m *Manager, what string, fn func(context.Context) (T, error)) (T, error) {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)

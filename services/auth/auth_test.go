@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"github.com/omarmaarouf18/weft/kit/service"
 )
@@ -53,9 +52,8 @@ type harness struct {
 }
 
 func newHarness(t *testing.T) *harness {
-	mr := miniredis.RunT(t)
 	env := map[string]string{
-		"APP_ENV": "test", "REDIS_URI": "redis://" + mr.Addr(),
+		"APP_ENV":    "test",
 		"JWT_SECRET": "0123456789abcdef0123456789abcdef", "INTERNAL_SERVICE_TOKEN": internalTok,
 	}
 	s, err := service.New("auth", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
@@ -63,7 +61,7 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
-	a, err := build(s)
+	a, err := build(s, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +235,11 @@ func TestProductionRefusesLogSenders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Shutdown(context.Background())
-	if _, err := build(s); err != nil {
+	if _, err := build(s, nil); err != nil {
 		t.Fatalf("dev with log senders: %v", err)
 	}
 	s.Config.Dev = false
-	if _, err := build(s); err == nil {
+	if _, err := build(s, nil); err == nil {
 		t.Fatal("log senders must be refused outside dev")
 	}
 }

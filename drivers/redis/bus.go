@@ -1,4 +1,4 @@
-package bus
+package redis
 
 import (
 	"context"
@@ -14,11 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/omarmaarouf18/weft/kit/bus"
+	goredis "github.com/redis/go-redis/v9"
 )
 
-// RedisOptions tunes the Redis Streams bus.
-type RedisOptions struct {
+// BusOptions tunes the Redis Streams bus.
+type BusOptions struct {
 	// Prefix for stream keys (default "bus:"), so topic "orders.created" is
 	// stored at "bus:orders.created" and its dead letters at
 	// "bus:orders.created:dlq".
@@ -28,9 +29,11 @@ type RedisOptions struct {
 	Logger *slog.Logger
 }
 
-// Redis is a Bus on Redis Streams consumer groups.
-type Redis struct {
-	rdb      *redis.Client
+// Bus is a bus.Bus on Redis Streams consumer groups: durable, shared by
+// every instance, with redelivery of failed and abandoned messages and a
+// dead-letter stream per topic.
+type Bus struct {
+	rdb      *goredis.Client
 	prefix   string
 	maxLen   int64
 	log      *slog.Logger
@@ -42,8 +45,8 @@ type Redis struct {
 	wg     sync.WaitGroup
 }
 
-// NewRedis builds a bus over rdb.
-func NewRedis(rdb *redis.Client, o RedisOptions) *Redis {
+// NewBus builds a bus over rdb.
+func NewBus(rdb *goredis.Client, o BusOptions) *Bus {
 	if o.Prefix == "" {
 		o.Prefix = "bus:"
 	}
@@ -53,7 +56,7 @@ func NewRedis(rdb *redis.Client, o RedisOptions) *Redis {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	return &Redis{rdb: rdb, prefix: o.Prefix, maxLen: o.MaxLen, log: o.Logger, consumer: consumerName()}
+	return &Bus{rdb: rdb, prefix: o.Prefix, maxLen: o.MaxLen, log: o.Logger, consumer: consumerName()}
 }
 
 func consumerName() string {
@@ -66,23 +69,20 @@ func consumerName() string {
 	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(b[:]))
 }
 
-func (b *Redis) stream(topic string) string { return b.prefix + topic }
-func (b *Redis) dlq(topic string) string    { return b.prefix + topic + ":dlq" }
+func (b *Bus) stream(topic string) string { return b.prefix + topic }
+func (b *Bus) dlq(topic string) string    { return b.prefix + topic + ":dlq" }
 
-// Publish implements Bus.
-func (b *Redis) Publish(ctx context.Context, topic string, data []byte, opts ...PublishOption) (string, error) {
-	if err := ValidateName("topic", topic); err != nil {
+// Publish implements bus.Bus.
+func (b *Bus) Publish(ctx context.Context, topic string, data []byte, opts ...bus.PublishOption) (string, error) {
+	if err := bus.ValidateName("topic", topic); err != nil {
 		return "", err
 	}
-	var po PublishConfig
-	for _, o := range opts {
-		o(&po)
-	}
-	hdr, err := json.Marshal(InjectTrace(ctx, po.Headers))
+	po := bus.PublishSettings(opts...)
+	hdr, err := json.Marshal(bus.InjectTrace(ctx, po.Headers))
 	if err != nil {
 		return "", fmt.Errorf("bus: headers: %w", err)
 	}
-	id, err := b.rdb.XAdd(ctx, &redis.XAddArgs{
+	id, err := b.rdb.XAdd(ctx, &goredis.XAddArgs{
 		Stream: b.stream(topic),
 		MaxLen: b.maxLen,
 		Approx: true,
@@ -94,18 +94,15 @@ func (b *Redis) Publish(ctx context.Context, topic string, data []byte, opts ...
 	return id, nil
 }
 
-// Subscribe implements Bus.
-func (b *Redis) Subscribe(ctx context.Context, topic, group string, h Handler, opts ...SubscribeOption) error {
-	if err := ValidateName("topic", topic); err != nil {
+// Subscribe implements bus.Bus.
+func (b *Bus) Subscribe(ctx context.Context, topic, group string, h bus.Handler, opts ...bus.SubscribeOption) error {
+	if err := bus.ValidateName("topic", topic); err != nil {
 		return err
 	}
-	if err := ValidateName("group", group); err != nil {
+	if err := bus.ValidateName("group", group); err != nil {
 		return err
 	}
-	so := DefaultSubscribeConfig()
-	for _, o := range opts {
-		o(&so)
-	}
+	so := bus.SubscribeSettings(opts...)
 	start := "$"
 	if so.FromStart {
 		start = "0"
@@ -130,8 +127,8 @@ func (b *Redis) Subscribe(ctx context.Context, topic, group string, h Handler, o
 	return nil
 }
 
-// Close implements Bus.
-func (b *Redis) Close() error {
+// Close implements bus.Bus.
+func (b *Bus) Close() error {
 	b.mu.Lock()
 	b.closed = true
 	for _, c := range b.cancel {
@@ -143,8 +140,8 @@ func (b *Redis) Close() error {
 	return nil
 }
 
-// DeadLetters implements Bus.
-func (b *Redis) DeadLetters(ctx context.Context, topic string, n int) ([]DeadLetter, error) {
+// DeadLetters implements bus.Bus.
+func (b *Bus) DeadLetters(ctx context.Context, topic string, n int) ([]bus.DeadLetter, error) {
 	if n <= 0 {
 		n = 100
 	}
@@ -152,24 +149,24 @@ func (b *Redis) DeadLetters(ctx context.Context, topic string, n int) ([]DeadLet
 	if err != nil {
 		return nil, fmt.Errorf("bus: read dead letters %s: %w", topic, err)
 	}
-	out := make([]DeadLetter, 0, len(entries))
+	out := make([]bus.DeadLetter, 0, len(entries))
 	for _, e := range entries {
 		m := decode(topic, e)
 		m.ID = str(e.Values["id"])
 		if a, err := strconv.Atoi(str(e.Values["a"])); err == nil {
 			m.Attempt = a
 		}
-		out = append(out, DeadLetter{Message: m, Group: str(e.Values["g"]), Reason: str(e.Values["r"])})
+		out = append(out, bus.DeadLetter{Message: m, Group: str(e.Values["g"]), Reason: str(e.Values["r"])})
 	}
 	return out, nil
 }
 
 type redisSub struct {
-	b     *Redis
+	b     *Bus
 	topic string
 	group string
-	h     Handler
-	o     SubscribeConfig
+	h     bus.Handler
+	o     bus.SubscribeConfig
 	sem   chan struct{}
 	wg    sync.WaitGroup
 }
@@ -178,7 +175,7 @@ func (s *redisSub) readLoop(ctx context.Context) {
 	defer s.wg.Wait()
 	stream := s.b.stream(s.topic)
 	for ctx.Err() == nil {
-		res, err := s.b.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+		res, err := s.b.rdb.XReadGroup(ctx, &goredis.XReadGroupArgs{
 			Group:    s.group,
 			Consumer: s.b.consumer,
 			Streams:  []string{stream, ">"},
@@ -186,7 +183,7 @@ func (s *redisSub) readLoop(ctx context.Context) {
 			Block:    s.o.Block,
 		}).Result()
 		if err != nil {
-			if errors.Is(err, redis.Nil) || ctx.Err() != nil {
+			if errors.Is(err, goredis.Nil) || ctx.Err() != nil {
 				continue
 			}
 			if strings.Contains(err.Error(), "NOGROUP") {
@@ -224,12 +221,12 @@ func (s *redisSub) claimLoop(ctx context.Context) {
 		}
 		start := "0-0"
 		for ctx.Err() == nil {
-			msgs, next, err := s.b.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			msgs, next, err := s.b.rdb.XAutoClaim(ctx, &goredis.XAutoClaimArgs{
 				Stream: stream, Group: s.group, Consumer: s.b.consumer,
 				MinIdle: s.o.ClaimIdle, Start: start, Count: 50,
 			}).Result()
 			if err != nil {
-				if ctx.Err() == nil && !errors.Is(err, redis.Nil) {
+				if ctx.Err() == nil && !errors.Is(err, goredis.Nil) {
 					s.b.log.Warn("bus: claim failed", slog.String("topic", s.topic), slog.String("error", err.Error()))
 				}
 				break
@@ -253,7 +250,7 @@ func (s *redisSub) claimLoop(ctx context.Context) {
 // deliveries returns the delivery count Redis keeps for id (already
 // incremented by the claim that handed it to us).
 func (s *redisSub) deliveries(ctx context.Context, id string) int {
-	p, err := s.b.rdb.XPendingExt(ctx, &redis.XPendingExtArgs{
+	p, err := s.b.rdb.XPendingExt(ctx, &goredis.XPendingExtArgs{
 		Stream: s.b.stream(s.topic), Group: s.group, Start: id, End: id, Count: 1,
 	}).Result()
 	if err != nil || len(p) == 0 {
@@ -262,7 +259,7 @@ func (s *redisSub) deliveries(ctx context.Context, id string) int {
 	return int(p[0].RetryCount)
 }
 
-func (s *redisSub) dispatch(ctx context.Context, e redis.XMessage, attempt int) {
+func (s *redisSub) dispatch(ctx context.Context, e goredis.XMessage, attempt int) {
 	select {
 	case s.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -282,7 +279,7 @@ func (s *redisSub) dispatch(ctx context.Context, e redis.XMessage, attempt int) 
 			if aerr := s.b.rdb.XAck(actx, s.b.stream(s.topic), s.group, e.ID).Err(); aerr != nil {
 				s.b.log.Warn("bus: ack failed", slog.String("topic", s.topic), slog.String("id", e.ID), slog.String("error", aerr.Error()))
 			}
-		case IsPermanent(err):
+		case bus.IsPermanent(err):
 			s.deadLetter(actx, e, attempt, err.Error())
 		case attempt >= s.o.MaxDeliveries:
 			s.deadLetter(actx, e, attempt, err.Error())
@@ -293,24 +290,24 @@ func (s *redisSub) dispatch(ctx context.Context, e redis.XMessage, attempt int) 
 	}()
 }
 
-func (s *redisSub) call(ctx context.Context, m Message) (err error) {
+func (s *redisSub) call(ctx context.Context, m bus.Message) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("bus: handler panic: %v", r)
 		}
 	}()
-	hctx, cancel := context.WithTimeout(ExtractTrace(ctx, m.Headers), s.o.HandlerTimeout)
+	hctx, cancel := context.WithTimeout(bus.ExtractTrace(ctx, m.Headers), s.o.HandlerTimeout)
 	defer cancel()
 	return s.h(hctx, m)
 }
 
-func (s *redisSub) deadLetter(ctx context.Context, e redis.XMessage, attempt int, reason string) {
+func (s *redisSub) deadLetter(ctx context.Context, e goredis.XMessage, attempt int, reason string) {
 	vals := map[string]any{"id": e.ID, "g": s.group, "r": reason, "a": strconv.Itoa(attempt)}
 	for k, v := range e.Values {
 		vals[k] = v
 	}
 	pipe := s.b.rdb.TxPipeline()
-	pipe.XAdd(ctx, &redis.XAddArgs{Stream: s.b.dlq(s.topic), MaxLen: s.b.maxLen, Approx: true, Values: vals})
+	pipe.XAdd(ctx, &goredis.XAddArgs{Stream: s.b.dlq(s.topic), MaxLen: s.b.maxLen, Approx: true, Values: vals})
 	pipe.XAck(ctx, s.b.stream(s.topic), s.group, e.ID)
 	if _, err := pipe.Exec(ctx); err != nil {
 		s.b.log.Error("bus: dead-lettering failed", slog.String("topic", s.topic), slog.String("id", e.ID), slog.String("error", err.Error()))
@@ -320,8 +317,8 @@ func (s *redisSub) deadLetter(ctx context.Context, e redis.XMessage, attempt int
 		slog.String("id", e.ID), slog.Int("attempt", attempt), slog.String("reason", reason))
 }
 
-func decode(topic string, e redis.XMessage) Message {
-	m := Message{ID: e.ID, Topic: topic, Key: str(e.Values["k"]), Data: []byte(str(e.Values["d"]))}
+func decode(topic string, e goredis.XMessage) bus.Message {
+	m := bus.Message{ID: e.ID, Topic: topic, Key: str(e.Values["k"]), Data: []byte(str(e.Values["d"]))}
 	if h := str(e.Values["h"]); h != "" {
 		_ = json.Unmarshal([]byte(h), &m.Headers)
 	}

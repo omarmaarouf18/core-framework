@@ -26,9 +26,11 @@ both clients whether it used them or not.
 4. **Every capability has an exported conformance suite** (`bustest`, `kvtest`, `pubsubtest`,
    `ratelimittest`). The memory implementation and every driver run the same suite, so a new driver
    is correct when the suite passes.
-5. **Missing capabilities keep today's behaviour**: the bus falls back to memory with a warning;
-   `jwt` refuses to start without a `kv.Store` outside dev; rate limiters fail closed without a
-   store; `ws` without pub/sub delivers on the local instance only.
+5. **Missing capabilities**: the bus falls back to the in-process bus with a warning. In dev
+   (`APP_ENV=local|test`) a missing `kv`, `pubsub` or `ratelimit` store gets its in-process
+   implementation, so a service runs and tests with no infrastructure. Outside dev it stays nil and
+   its users fail closed or stay local: `jwt` refuses to start without a `kv.Store`, rate limiters
+   deny every request without a store, `ws` without pub/sub delivers on the local instance only.
 
 ## Consequences
 - Breaking kit API (pre-1.0, minor bump): `service.RequireMongo/RequireRedis`, `Service.Mongo`,

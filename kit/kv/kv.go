@@ -25,6 +25,14 @@ type Store interface {
 	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
 	// Delete removes key. Deleting a missing key is not an error.
 	Delete(ctx context.Context, key string) error
+	// Take returns the value of key and deletes it, atomically: when several
+	// callers take the same key at once, exactly one gets found == true
+	// (one-time codes, refresh-token rotation).
+	Take(ctx context.Context, key string) (value []byte, found bool, err error)
+	// Replace overwrites the value of an existing key and keeps its
+	// remaining lifetime (an attempt counter stored with a code). It reports
+	// false, and stores nothing, when key does not exist.
+	Replace(ctx context.Context, key string, value []byte) (bool, error)
 }
 
 // ErrEmptyKey is returned for an empty key by every implementation.
@@ -113,3 +121,38 @@ func (m *Memory) Delete(_ context.Context, key string) error {
 }
 
 func (e entry) expired(now time.Time) bool { return !e.expires.IsZero() && !now.Before(e.expires) }
+
+// Take implements Store.
+func (m *Memory) Take(_ context.Context, key string) ([]byte, bool, error) {
+	if key == "" {
+		return nil, false, ErrEmptyKey
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.items[key]
+	if !ok {
+		return nil, false, nil
+	}
+	delete(m.items, key)
+	if e.expired(m.now()) {
+		return nil, false, nil
+	}
+	return e.value, true, nil
+}
+
+// Replace implements Store.
+func (m *Memory) Replace(_ context.Context, key string, value []byte) (bool, error) {
+	if key == "" {
+		return false, ErrEmptyKey
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.items[key]
+	if !ok || e.expired(m.now()) {
+		delete(m.items, key)
+		return false, nil
+	}
+	e.value = append([]byte(nil), value...)
+	m.items[key] = e
+	return true, nil
+}

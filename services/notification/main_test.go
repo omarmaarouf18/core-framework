@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/gorilla/websocket"
 	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/obs"
@@ -21,14 +20,13 @@ const secret = "0123456789abcdef0123456789abcdef"
 const internalTok = "internal-token-internal-token-001"
 
 func TestInboxLivePushAndBus(t *testing.T) {
-	mr := miniredis.RunT(t)
-	env := map[string]string{"APP_ENV": "test", "REDIS_URI": "redis://" + mr.Addr(), "JWT_SECRET": secret, "INTERNAL_SERVICE_TOKEN": internalTok}
+	env := map[string]string{"APP_ENV": "test", "JWT_SECRET": secret, "INTERNAL_SERVICE_TOKEN": internalTok}
 	s, err := service.New("notification", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Shutdown(context.Background())
-	if err := setup(s); err != nil {
+	if err := setup(s, nil); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(s.Handler())

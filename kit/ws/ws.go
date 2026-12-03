@@ -1,9 +1,9 @@
 // Package ws is a WebSocket hub: connections join rooms, any instance can
-// broadcast to a room or a user, and Redis Pub/Sub fans messages out across
-// instances. A user whose account is suspended or whose tokens are revoked
-// (jwt "account:events") is disconnected everywhere.
+// broadcast to a room or a user, and a pubsub.PubSub fans messages out
+// across instances. A user whose account is suspended or whose tokens are
+// revoked (jwt "account:events") is disconnected everywhere.
 //
-//	hub := ws.NewHub(ws.Options{Redis: rdb, AllowedOrigins: []string{"https://app.example.com"}})
+//	hub := ws.NewHub(ws.Options{PubSub: s.PubSub, AllowedOrigins: []string{"https://app.example.com"}})
 //	mux.Handle("GET /ws", auth.RequireUser(jwtm, auth.UserOptions{AllowQueryToken: true})(
 //	    http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 //	        c := auth.ClaimsFrom(r.Context())
@@ -29,14 +29,14 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/redis/go-redis/v9"
+	"github.com/omarmaarouf18/weft/kit/pubsub"
 )
 
 // Options configures a Hub.
 type Options struct {
-	// Redis enables cross-instance fan-out; nil keeps delivery local (dev,
-	// or a single instance).
-	Redis *redis.Client
+	// PubSub enables cross-instance fan-out and account events; nil keeps
+	// delivery on this instance (dev, or a single instance).
+	PubSub pubsub.PubSub
 	// AllowedOrigins lists exact origins (scheme://host[:port]) browsers may
 	// connect from. Empty allows requests without an Origin header only
 	// (native mobile and server clients).
@@ -46,7 +46,7 @@ type Options struct {
 	// (browsers cannot set headers, so some clients carry credentials that
 	// way). Empty means no subprotocol is negotiated.
 	Subprotocols []string
-	// ChannelPrefix for Redis Pub/Sub channels (default "ws:").
+	// ChannelPrefix for the hub's pub/sub channels (default "ws:").
 	ChannelPrefix string
 	// AccountEvents is the jwt revocation channel (default
 	// "account:events"; "-" disables).
@@ -79,9 +79,8 @@ type Hub struct {
 	rooms map[string]map[*Conn]struct{}
 	conns map[*Conn]struct{}
 
-	cancel context.CancelFunc
-	done   chan struct{}
-	once   sync.Once
+	sub  pubsub.Subscription
+	once sync.Once
 }
 
 // Conn is one WebSocket connection.
@@ -99,8 +98,20 @@ type Conn struct {
 	closed bool
 }
 
-// NewHub builds a hub and, when Redis is set, starts the fan-out subscriber.
+// NewHub builds a hub and, when PubSub is set, subscribes to the fan-out
+// and account-event channels. A failed subscription is logged and the hub
+// keeps serving this instance; use NewHubContext to treat it as an error.
 func NewHub(o Options) *Hub {
+	h, err := NewHubContext(context.Background(), o)
+	if err != nil {
+		h.o.Logger.Error("ws: cross-instance fan-out unavailable", slog.String("error", err.Error()))
+	}
+	return h
+}
+
+// NewHubContext is NewHub returning the subscription error. The hub is
+// usable (local delivery) even when err is not nil.
+func NewHubContext(ctx context.Context, o Options) (*Hub, error) {
 	if o.ChannelPrefix == "" {
 		o.ChannelPrefix = "ws:"
 	}
@@ -130,22 +141,20 @@ func NewHub(o Options) *Hub {
 		instance: randomID(),
 		rooms:    map[string]map[*Conn]struct{}{},
 		conns:    map[*Conn]struct{}{},
-		done:     make(chan struct{}),
 	}
 	h.upgrader = websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096, CheckOrigin: h.checkOrigin, Subprotocols: o.Subprotocols}
-	if o.Redis != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		h.cancel = cancel
+	if o.PubSub != nil {
 		channels := []string{o.ChannelPrefix + "*"}
-		ps := o.Redis.PSubscribe(ctx, channels...)
 		if o.AccountEvents != "-" {
-			_ = ps.Subscribe(ctx, o.AccountEvents)
+			channels = append(channels, o.AccountEvents)
 		}
-		go h.fanIn(ctx, ps)
-	} else {
-		close(h.done)
+		sub, err := o.PubSub.Subscribe(ctx, h.fanIn, channels...)
+		if err != nil {
+			return h, err
+		}
+		h.sub = sub
 	}
-	return h
+	return h, nil
 }
 
 func (h *Hub) checkOrigin(r *http.Request) bool {
@@ -347,14 +356,14 @@ type envelope struct {
 // Broadcast delivers msg to every connection in room on every instance.
 func (h *Hub) Broadcast(ctx context.Context, room string, msg []byte) error {
 	h.deliver(room, msg)
-	if h.o.Redis == nil {
+	if h.o.PubSub == nil {
 		return nil
 	}
 	b, err := json.Marshal(envelope{Origin: h.instance, Room: room, Data: msg})
 	if err != nil {
 		return err
 	}
-	return h.o.Redis.Publish(ctx, h.o.ChannelPrefix+room, b).Err()
+	return h.o.PubSub.Publish(ctx, h.o.ChannelPrefix+room, b)
 }
 
 // SendToUser delivers msg to every connection of userID on every instance.
@@ -397,38 +406,27 @@ func (h *Hub) deliver(room string, msg []byte) {
 	}
 }
 
-func (h *Hub) fanIn(ctx context.Context, ps *redis.PubSub) {
-	defer close(h.done)
-	defer ps.Close()
-	ch := ps.Channel()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case m, ok := <-ch:
-			if !ok {
-				return
-			}
-			if m.Channel == h.o.AccountEvents {
-				h.onAccountEvent(m.Payload)
-				continue
-			}
-			var e envelope
-			if err := json.Unmarshal([]byte(m.Payload), &e); err != nil || e.Origin == h.instance {
-				continue
-			}
-			h.deliver(e.Room, e.Data)
-		}
+// fanIn handles one pub/sub message: an account event, or a broadcast from
+// another instance (this instance's own broadcasts were delivered locally).
+func (h *Hub) fanIn(channel string, payload []byte) {
+	if channel == h.o.AccountEvents {
+		h.onAccountEvent(payload)
+		return
 	}
+	var e envelope
+	if err := json.Unmarshal(payload, &e); err != nil || e.Origin == h.instance {
+		return
+	}
+	h.deliver(e.Room, e.Data)
 }
 
-func (h *Hub) onAccountEvent(payload string) {
+func (h *Hub) onAccountEvent(payload []byte) {
 	var ev struct {
 		Action string `json:"action"`
 		UserID string `json:"user_id"`
 		SID    string `json:"sid"`
 	}
-	if json.Unmarshal([]byte(payload), &ev) != nil {
+	if json.Unmarshal(payload, &ev) != nil {
 		return
 	}
 	switch {
@@ -449,11 +447,11 @@ func (h *Hub) onAccountEvent(payload string) {
 	}
 }
 
-// Close disconnects everyone and stops the fan-out subscriber.
+// Close stops the fan-out subscription and disconnects everyone.
 func (h *Hub) Close() {
 	h.once.Do(func() {
-		if h.cancel != nil {
-			h.cancel()
+		if h.sub != nil {
+			_ = h.sub.Close()
 		}
 		h.mu.RLock()
 		all := make([]*Conn, 0, len(h.conns))
@@ -464,7 +462,6 @@ func (h *Hub) Close() {
 		for _, c := range all {
 			c.Close()
 		}
-		<-h.done
 	})
 }
 

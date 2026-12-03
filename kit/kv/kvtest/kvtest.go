@@ -108,6 +108,85 @@ func Run(t *testing.T, newHarness func(t *testing.T) Harness) {
 		}
 	})
 
+	t.Run("take returns and deletes", func(t *testing.T) {
+		h := newHarness(t)
+		_ = h.Store.Set(ctx, "code", []byte("123"), time.Minute)
+		v, ok, err := h.Store.Take(ctx, "code")
+		if err != nil || !ok || string(v) != "123" {
+			t.Fatalf("Take = %q, %v, %v", v, ok, err)
+		}
+		if _, ok, err := h.Store.Take(ctx, "code"); ok || err != nil {
+			t.Fatalf("second Take found = %v, err %v", ok, err)
+		}
+		if _, ok, _ := h.Store.Get(ctx, "code"); ok {
+			t.Fatal("key still present after Take")
+		}
+	})
+
+	t.Run("exactly one concurrent take wins", func(t *testing.T) {
+		h := newHarness(t)
+		_ = h.Store.Set(ctx, "once", []byte("x"), time.Minute)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		wins := 0
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, ok, err := h.Store.Take(ctx, "once")
+				if err != nil {
+					t.Error(err)
+				}
+				if ok {
+					mu.Lock()
+					wins++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if wins != 1 {
+			t.Fatalf("%d callers took the key, want exactly 1", wins)
+		}
+	})
+
+	t.Run("take ignores expired entries", func(t *testing.T) {
+		h := newHarness(t)
+		_ = h.Store.Set(ctx, "old", []byte("x"), time.Second)
+		h.Advance(2 * time.Second)
+		if _, ok, err := h.Store.Take(ctx, "old"); ok || err != nil {
+			t.Fatalf("Take(expired) found = %v, err %v", ok, err)
+		}
+	})
+
+	t.Run("replace keeps the lifetime", func(t *testing.T) {
+		h := newHarness(t)
+		_ = h.Store.Set(ctx, "otp", []byte("attempts=0"), 3*time.Second)
+		h.Advance(2 * time.Second)
+		ok, err := h.Store.Replace(ctx, "otp", []byte("attempts=1"))
+		if err != nil || !ok {
+			t.Fatalf("Replace = %v, %v", ok, err)
+		}
+		if v, _, _ := h.Store.Get(ctx, "otp"); string(v) != "attempts=1" {
+			t.Fatalf("value = %q", v)
+		}
+		h.Advance(1500 * time.Millisecond)
+		if _, ok, _ := h.Store.Get(ctx, "otp"); ok {
+			t.Fatal("Replace extended the lifetime; it must keep the original expiry")
+		}
+	})
+
+	t.Run("replace does not create", func(t *testing.T) {
+		h := newHarness(t)
+		ok, err := h.Store.Replace(ctx, "absent", []byte("x"))
+		if err != nil || ok {
+			t.Fatalf("Replace(absent) = %v, %v; want false, nil", ok, err)
+		}
+		if _, found, _ := h.Store.Get(ctx, "absent"); found {
+			t.Fatal("Replace created a missing key")
+		}
+	})
+
 	t.Run("empty key is rejected", func(t *testing.T) {
 		h := newHarness(t)
 		if err := h.Store.Set(ctx, "", []byte("x"), 0); !errors.Is(err, kv.ErrEmptyKey) {

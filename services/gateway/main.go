@@ -35,10 +35,15 @@ import (
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"github.com/omarmaarouf18/weft/kit/ratelimit"
 	"github.com/omarmaarouf18/weft/kit/service"
+
+	"github.com/omarmaarouf18/weft/drivers/redis"
 )
 
 func main() {
-	service.Main("gateway", setup, service.PublicListener(), service.RequireRedis(), service.WithLargeBodies("/"))
+	// The gateway keeps no state of its own: Redis only shares the rate
+	// limits between its instances.
+	service.Main("gateway", setup, service.PublicListener(), service.WithLargeBodies("/"),
+		service.With(redis.New(redis.Required(), redis.Provide(redis.CapLimits))))
 }
 
 // Route maps a path prefix to a backend.
@@ -99,8 +104,10 @@ func setup(s *service.Service) error {
 	if err := s.Env.Err(); err != nil {
 		return err
 	}
-	if s.Redis != nil && perMin > 0 {
-		g.limiter = ratelimit.NewRateLimiter(s.Redis, perMin, time.Minute, "gateway:ip")
+	if perMin > 0 {
+		// Without a store (driver missing outside dev) the limiter denies
+		// every request: fail closed.
+		g.limiter = ratelimit.NewRateLimiter(s.Limits, perMin, time.Minute, "gateway:ip")
 	}
 	g.proxies = map[string]*httputil.ReverseProxy{}
 	for _, r := range routes {
