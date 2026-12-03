@@ -79,3 +79,41 @@ func TestRequireUser(t *testing.T) {
 		t.Fatal("right role must pass")
 	}
 }
+
+func TestServicesOnlyWithoutCertificates(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})
+	dev := ServicesOnly(ServiceOptions{InternalToken: "tok"})(ok)
+	if do(dev, "/internal/x", nil).Code != 401 || do(dev, "/internal/x", map[string]string{HeaderInternalToken: "bad"}).Code != 401 {
+		t.Fatal("dev: a wrong or missing token must be refused")
+	}
+	if do(dev, "/internal/x", map[string]string{HeaderInternalToken: "tok"}).Code != 200 {
+		t.Fatal("dev: the internal token must be accepted without TLS")
+	}
+	prod := ServicesOnly(ServiceOptions{InternalToken: "tok", RequireCertificate: true})(ok)
+	if do(prod, "/internal/x", map[string]string{HeaderInternalToken: "tok"}).Code != 401 {
+		t.Fatal("outside dev the token alone must not be enough")
+	}
+	noToken := ServicesOnly(ServiceOptions{})(ok)
+	if do(noToken, "/internal/x", map[string]string{HeaderInternalToken: ""}).Code != 401 {
+		t.Fatal("no certificate and no token configured: refuse")
+	}
+}
+
+func TestFromGatewayWithoutCertificates(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})
+	dev := FromGateway(GatewayOptions{Secret: "gw", Skip: []string{"/internal/"}})(ok)
+	if do(dev, "/x", nil).Code != 401 || do(dev, "/x", map[string]string{HeaderGatewaySecret: "gw"}).Code != 200 {
+		t.Fatal("dev with a secret: the secret is checked")
+	}
+	if do(dev, "/internal/y", nil).Code != 200 {
+		t.Fatal("skipped prefixes pass")
+	}
+	open := FromGateway(GatewayOptions{})(ok)
+	if do(open, "/x", nil).Code != 200 {
+		t.Fatal("dev without a secret: direct calls are allowed")
+	}
+	prod := FromGateway(GatewayOptions{Secret: "gw", RequireCertificate: true})(ok)
+	if do(prod, "/x", map[string]string{HeaderGatewaySecret: "gw"}).Code != 401 {
+		t.Fatal("outside dev the secret alone must not be enough")
+	}
+}

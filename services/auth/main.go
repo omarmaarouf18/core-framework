@@ -130,7 +130,7 @@ func build(s *service.Service, db *gomongo.Database) (*Auth, error) {
 func (a *Auth) routes(s *service.Service) {
 	jwtm := a.jwt
 	user := auth.RequireUser(jwtm, auth.UserOptions{})
-	internal := auth.InternalOnly(s.Config.InternalToken)
+	internal := s.ServicesOnly() // any service of the internal CA, never the gateway
 	s.HandleFunc("POST /auth/otp/request", a.requestOTP)
 	s.HandleFunc("POST /auth/otp/verify", a.verifyOTP)
 	s.HandleFunc("POST /auth/refresh", a.refresh)

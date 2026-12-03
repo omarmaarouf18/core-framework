@@ -6,6 +6,7 @@ import (
 
 	"github.com/omarmaarouf18/weft/kit/auth"
 	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/httpx"
 )
 
 // HTTPClient is a plain HTTP client with the service's outbound TLS (mutual
@@ -33,4 +34,17 @@ func (s *Service) TokenVerifier() (*jwt.Manager, error) {
 		return nil, err
 	}
 	return jwt.New(jwt.Options{Keys: keys, Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev, Logger: s.Log})
+}
+
+// ServicesOnly guards routes for other services (put them under /internal/,
+// which the gateway never forwards). Callers are identified by their
+// verified certificate; allow names the services that may call, none means
+// any service of the internal CA except the gateway. Outside dev a caller
+// without a certificate is refused; in dev, without TLS, the internal token
+// is checked instead. The caller's name is auth.ServiceFrom(ctx).
+func (s *Service) ServicesOnly(allow ...string) httpx.Middleware {
+	return auth.ServicesOnly(auth.ServiceOptions{
+		Allow: allow, Deny: []string{s.Config.GatewayIdentity},
+		RequireCertificate: !s.Config.Dev, InternalToken: s.Config.InternalToken,
+	})
 }

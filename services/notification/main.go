@@ -119,7 +119,7 @@ func (n *Notifier) routes(s *service.Service, jwtm *jwt.Manager) {
 	s.Handle("POST /notifications/{id}/read", user(http.HandlerFunc(n.markRead)))
 	s.Handle("POST /notifications/read-all", user(http.HandlerFunc(n.markAll)))
 	s.Handle("GET /notifications/ws", wsUser(http.HandlerFunc(n.socket)))
-	s.Handle("POST /internal/notifications", auth.InternalOnly(s.Config.InternalToken)(http.HandlerFunc(n.internalSend)))
+	s.Handle("POST /internal/notifications", s.ServicesOnly()(http.HandlerFunc(n.internalSend)))
 }
 
 // deliver stores the notification and pushes it to the user's connections.

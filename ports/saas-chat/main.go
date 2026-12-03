@@ -162,6 +162,9 @@ func wire(s *service.Service, d deps) error {
 	att := &Attachments{chat: chat, files: d.files, signer: newURLSigner(signing),
 		baseURL: env.String("STORAGE_BASE_URL", "/api/v1"), ttl: 24 * time.Hour}
 
+	// saas-core's callers authenticate with the shared internal token; they
+	// also present certificates, but the port keeps the original contract
+	// until saas-core's certificate names are agreed (see docs/ports).
 	internal := auth.InternalOnly(s.Config.InternalToken)
 	in := func(f http.HandlerFunc) http.Handler { return internal(f) }
 
