@@ -508,9 +508,43 @@ func TestAttachments(t *testing.T) {
 	}
 }
 
+// TestReviewerTokenIsNotAUserToken: an agent token never authenticates a
+// customer route (saas-core answers 401 on /tickets/mine for any non-user token).
 func TestReviewerTokenIsNotAUserToken(t *testing.T) {
 	e := newEnv(t)
-	if st, _, _ := e.do("GET", "/chat/tickets/mine", nil, "Authorization", "Bearer "+agentTok); st != 403 {
+	if st, _, _ := e.do("GET", "/chat/tickets/mine", nil, "Authorization", "Bearer "+agentTok); st != 401 {
 		t.Fatalf("agent token on a customer route: %d", st)
+	}
+}
+
+// TestTicketBadTokenStatus pins the saas-core contract for a rejected user
+// token: POST /chat/tickets answers 403 and GET /chat/tickets/mine answers 401
+// (both with an "error" field), while a missing token is 401 on both.
+func TestTicketBadTokenStatus(t *testing.T) {
+	e := newEnv(t)
+	forged := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"
+	cases := []struct {
+		method, path, token string
+		want                int
+	}{
+		{"POST", "/chat/tickets", forged, http.StatusForbidden},
+		{"POST", "/chat/tickets", "not-a-jwt", http.StatusForbidden},
+		{"GET", "/chat/tickets/mine", forged, http.StatusUnauthorized},
+		{"GET", "/tickets/mine", forged, http.StatusUnauthorized},
+		{"POST", "/chat/tickets", "", http.StatusUnauthorized},
+		{"GET", "/chat/tickets/mine", "", http.StatusUnauthorized},
+	}
+	for _, c := range cases {
+		var hdr []string
+		if c.token != "" {
+			hdr = []string{"Authorization", "Bearer " + c.token}
+		}
+		st, body, _ := e.do(c.method, c.path, map[string]string{"context_id": "job-1"}, hdr...)
+		if st != c.want {
+			t.Errorf("%s %s token=%q: got %d, want %d", c.method, c.path, c.token, st, c.want)
+		}
+		if _, ok := body["error"]; !ok {
+			t.Errorf("%s %s: no error field in %v", c.method, c.path, body)
+		}
 	}
 }

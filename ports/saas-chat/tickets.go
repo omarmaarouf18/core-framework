@@ -42,27 +42,33 @@ func pageFrom(r *http.Request) Page {
 }
 
 // user authenticates an end user's JWT (ticket routes are customer-only).
-func (t *Tickets) user(w http.ResponseWriter, r *http.Request) (Caller, bool) {
+// rejectStatus is the status for a bad credential: the saas-core contract
+// answers 403 on POST /chat/tickets but 401 on GET /chat/tickets/mine
+// (tests/e2e/contract_chat_test.go, security_regression_test.go).
+func (t *Tickets) user(w http.ResponseWriter, r *http.Request, rejectStatus int) (Caller, bool) {
 	token := tokenFrom(r)
 	if token == "" {
 		writeErr(w, http.StatusUnauthorized, "missing token")
 		return Caller{}, false
 	}
-	if !looksLikeJWT(token) {
-		authFailure(w, r, errUnauthenticated)
-		return Caller{}, false
+	caller, err := Caller{}, error(errUnauthenticated)
+	if looksLikeJWT(token) {
+		caller, err = t.chat.identity.Resolve(r.Context(), token)
 	}
-	c, err := t.chat.identity.Resolve(r.Context(), token)
-	if err != nil {
+	if errors.Is(err, errUnavailable) {
 		authFailure(w, r, err)
 		return Caller{}, false
 	}
-	return c, true
+	if err != nil {
+		httpx.WriteSafeError(w, r, rejectStatus, httpx.ErrCodeInvalidToken, "invalid or expired token", nil)
+		return Caller{}, false
+	}
+	return caller, true
 }
 
 // Create serves POST /chat/tickets {"context_id"}.
 func (t *Tickets) Create(w http.ResponseWriter, r *http.Request) {
-	caller, ok := t.user(w, r)
+	caller, ok := t.user(w, r, http.StatusForbidden)
 	if !ok {
 		return
 	}
@@ -96,7 +102,7 @@ func (t *Tickets) Create(w http.ResponseWriter, r *http.Request) {
 
 // Mine serves GET /chat/tickets/mine.
 func (t *Tickets) Mine(w http.ResponseWriter, r *http.Request) {
-	caller, ok := t.user(w, r)
+	caller, ok := t.user(w, r, http.StatusUnauthorized)
 	if !ok {
 		return
 	}
