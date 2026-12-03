@@ -1,0 +1,82 @@
+# Local stack: docker compose -f deploy/docker-compose.yml --env-file deploy/.env up --build
+# Production needs APP_ENV=production, real secrets, and mTLS files for every
+# service (TLS_CERT_PATH / TLS_KEY_PATH / TLS_CA_PATH); the kit refuses to
+# start otherwise.
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  healthcheck:
+    test: ["CMD", "/app", "-healthcheck"]
+    interval: 5s
+    timeout: 4s
+    retries: 20
+  environment: &env
+    APP_ENV: ${APP_ENV:-local}
+    MONGO_URI: mongodb://mongo:27017
+    REDIS_URI: redis://redis:6379
+    JWT_SECRET: ${JWT_SECRET}
+    GATEWAY_SECRET: ${GATEWAY_SECRET}
+    INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN}
+  depends_on:
+    mongo: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  networks: [core]
+
+services:
+  mongo:
+    image: mongo:7
+    volumes: [mongo_data:/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      retries: 20
+    networks: [core]
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis_data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+    networks: [core]
+
+  gateway:
+    <<: *service
+    build: { context: .., args: { PKG: services/gateway } }
+    ports: ["8080:8080"]
+    environment:
+      <<: *env
+      API_PREFIX: /api/v1
+      # corectl adds new services here
+      ROUTES: /auth/=http://auth:8080,/notifications/=http://notification:8080,/orders/=http://orders:8080
+      CORS_ORIGINS: http://localhost:3000
+
+  auth:
+    <<: *service
+    build: { context: .., args: { PKG: services/auth } }
+    environment:
+      <<: *env
+      EMAIL_PROVIDER: log
+      SMS_PROVIDER: log
+
+  notification:
+    <<: *service
+    build: { context: .., args: { PKG: services/notification } }
+
+  orders:
+    <<: *service
+    build: { context: .., args: { PKG: examples/orders } }
+
+  # corectl:services
+
+volumes:
+  mongo_data:
+  redis_data:
+
+networks:
+  core:

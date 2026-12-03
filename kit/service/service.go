@@ -1,0 +1,618 @@
+// Package service turns a few lines into a production-shaped microservice.
+//
+//	func main() {
+//	    service.Main("orders", func(s *service.Service) error {
+//	        s.HandleFunc("GET /orders/{id}", getOrder)
+//	        return s.Subscribe("users.deleted", onUserDeleted)
+//	    })
+//	}
+//
+// The kit then provides, from the environment (see Config):
+//   - structured logging, request ids, panic recovery, security headers,
+//     body size limits
+//   - /healthz, /readyz (with Mongo/Redis checks) and /metrics
+//   - OpenTelemetry trace propagation over HTTP, gRPC and the bus
+//   - MongoDB and Redis connections, the event bus (Redis Streams, or in
+//     memory in dev)
+//   - mTLS on every listener and outbound call outside dev
+//   - a gRPC server when gRPC services are registered
+//   - graceful shutdown on SIGINT/SIGTERM
+package service
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/omarmaarouf18/core-framework/kit/auth"
+	"github.com/omarmaarouf18/core-framework/kit/bus"
+	"github.com/omarmaarouf18/core-framework/kit/config"
+	"github.com/omarmaarouf18/core-framework/kit/grpcx"
+	"github.com/omarmaarouf18/core-framework/kit/httpx"
+	"github.com/omarmaarouf18/core-framework/kit/logx"
+	"github.com/omarmaarouf18/core-framework/kit/mongox"
+	"github.com/omarmaarouf18/core-framework/kit/obs"
+	"github.com/omarmaarouf18/core-framework/kit/redisx"
+	"github.com/omarmaarouf18/core-framework/kit/svcclient"
+	"github.com/omarmaarouf18/core-framework/kit/tlsx"
+	"github.com/redis/go-redis/v9"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"google.golang.org/grpc"
+)
+
+// Service is a running microservice and the dependencies the kit wired.
+type Service struct {
+	Name    string
+	Config  Config
+	Env     *config.Env
+	Log     *slog.Logger
+	Health  *obs.Health
+	Metrics *obs.Registry
+	Audit   *httpx.Auditor
+
+	// Mongo is nil when MONGO_URI is unset (allowed in dev, or when the
+	// service does not use MongoDB).
+	Mongo       *mongo.Database
+	MongoClient *mongo.Client
+	// Redis is nil when REDIS_URI is unset (dev only for services that need it).
+	Redis *redis.Client
+	// Bus is Redis Streams when Redis is configured, otherwise in-memory.
+	Bus bus.Bus
+
+	ServerTLS *tls.Config
+	ClientTLS *tls.Config
+
+	mux        *http.ServeMux
+	middleware []httpx.Middleware
+	grpcSrv    *grpcx.Server
+	httpSrv    *http.Server
+	httpLn     net.Listener
+	adminSrv   *http.Server
+	adminLn    net.Listener
+	grpcLn     net.Listener
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closers    []func(context.Context) error
+	wg         sync.WaitGroup
+	serveErr   chan error
+	httpMetric *obs.HTTPMetrics
+	opts       options
+}
+
+type options struct {
+	getenv       func(string) string
+	requireMongo bool
+	requireRedis bool
+	registry     *obs.Registry
+	largeBody    []string
+	public       bool
+	behindGW     bool
+}
+
+// Option configures New.
+type Option func(*options)
+
+// RequireMongo makes MONGO_URI mandatory outside dev.
+func RequireMongo() Option { return func(o *options) { o.requireMongo = true } }
+
+// RequireRedis makes REDIS_URI mandatory outside dev.
+func RequireRedis() Option { return func(o *options) { o.requireRedis = true } }
+
+// WithGetenv reads configuration from fn instead of the process environment.
+func WithGetenv(fn func(string) string) Option { return func(o *options) { o.getenv = fn } }
+
+// WithRegistry uses r for metrics instead of obs.Default (tests).
+func WithRegistry(r *obs.Registry) Option { return func(o *options) { o.registry = r } }
+
+// PublicListener marks the HTTP listener as internet-facing (the API
+// gateway): browsers cannot present client certificates, so instead of mTLS
+// it serves TLS with PUBLIC_TLS_CERT_PATH/PUBLIC_TLS_KEY_PATH, or plain HTTP
+// behind a TLS-terminating proxy (Caddy, a load balancer). Outbound calls
+// keep the normal mTLS policy.
+func PublicListener() Option { return func(o *options) { o.public = true } }
+
+// BehindGateway declares that public traffic reaches this service only
+// through the API gateway. Outside dev it makes GATEWAY_SECRET and
+// INTERNAL_SERVICE_TOKEN mandatory, and it installs auth.GatewayOnly on every
+// route except /internal/ (guarded by the internal token instead) and the
+// probes. In dev without GATEWAY_SECRET the check is skipped so the service
+// can be called directly.
+func BehindGateway() Option { return func(o *options) { o.behindGW = true } }
+
+// WithLargeBodies lets requests under these path prefixes carry up to 10 MiB
+// (the default limit is 1 MiB).
+func WithLargeBodies(prefixes ...string) Option {
+	return func(o *options) { o.largeBody = append(o.largeBody, prefixes...) }
+}
+
+// New loads configuration, connects dependencies and returns the service
+// ready for routes. Every configuration problem is reported at once.
+func New(name string, opts ...Option) (*Service, error) {
+	o := options{getenv: os.Getenv, registry: obs.Default}
+	for _, fn := range opts {
+		fn(&o)
+	}
+	env := config.New(o.getenv)
+	cfg := LoadConfig(name, env)
+	var err error
+	if !cfg.Dev {
+		if o.requireMongo && cfg.MongoURI == "" {
+			env.Check(errors.New("config: MONGO_URI is required outside dev"))
+		}
+		if o.requireRedis && cfg.RedisURI == "" {
+			env.Check(errors.New("config: REDIS_URI is required outside dev"))
+		}
+		if o.behindGW && cfg.GatewaySecret == "" {
+			env.Check(errors.New("config: GATEWAY_SECRET is required outside dev"))
+		}
+		if o.behindGW && cfg.InternalToken == "" {
+			env.Check(errors.New("config: INTERNAL_SERVICE_TOKEN is required outside dev"))
+		}
+	}
+	var serverTLS *tls.Config
+	if o.public {
+		pub := tlsx.Files{Cert: env.String("PUBLIC_TLS_CERT_PATH", ""), Key: env.String("PUBLIC_TLS_KEY_PATH", "")}
+		serverTLS, err = tlsx.ServerConfig(pub, true)
+		env.Check(err)
+	} else {
+		serverTLS, err = tlsx.ServerConfig(cfg.TLS, cfg.Dev)
+		env.Check(err)
+	}
+	clientTLS, err := tlsx.ClientConfig(cfg.TLS, cfg.Dev)
+	env.Check(err)
+	if err := env.Err(); err != nil {
+		return nil, err
+	}
+
+	logger := logx.New(logx.Options{Service: name, Dev: cfg.Dev, Level: cfg.LogLevel})
+	obs.Setup()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Service{
+		Name: name, Config: cfg, Env: env, Log: logger,
+		Health: obs.NewHealth(2 * time.Second), Metrics: o.registry,
+		Audit:     httpx.NewAuditor(name),
+		ServerTLS: serverTLS, ClientTLS: clientTLS,
+		mux: http.NewServeMux(), ctx: ctx, cancel: cancel, opts: o,
+		serveErr:   make(chan error, 2),
+		httpMetric: obs.NewHTTPMetrics(o.registry),
+	}
+
+	if o.behindGW && cfg.GatewaySecret != "" {
+		s.middleware = append(s.middleware, auth.GatewayOnly(cfg.GatewaySecret, "/internal/"))
+	}
+
+	if cfg.MongoURI != "" {
+		client, db, err := mongox.Connect(ctx, cfg.MongoURI, cfg.MongoDatabase)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		s.Mongo, s.MongoClient = db, client
+		s.Health.Add("mongo", mongox.Ping(client))
+		s.OnShutdown(func(ctx context.Context) error { return client.Disconnect(ctx) })
+		logger.Info("mongodb connected", slog.String("database", cfg.MongoDatabase))
+	}
+	if cfg.RedisURI != "" {
+		rdb, err := redisx.Connect(ctx, cfg.RedisURI, o.getenv)
+		if err != nil {
+			s.shutdownDeps(context.Background())
+			cancel()
+			return nil, err
+		}
+		s.Redis = rdb
+		s.Health.Add("redis", redisx.Ping(rdb))
+		s.Bus = bus.NewRedis(rdb, bus.RedisOptions{Logger: logger})
+		logger.Info("redis connected; event bus on redis streams")
+	} else {
+		s.Bus = bus.NewMemory()
+		logger.Warn("REDIS_URI unset: event bus is in-memory (single process, messages lost on restart)")
+	}
+	return s, nil
+}
+
+// Context is cancelled when the service starts shutting down.
+func (s *Service) Context() context.Context { return s.ctx }
+
+// Handle registers h for a ServeMux pattern such as "GET /orders/{id}".
+func (s *Service) Handle(pattern string, h http.Handler) { s.mux.Handle(pattern, h) }
+
+// HandleFunc registers f for pattern.
+func (s *Service) HandleFunc(pattern string, f http.HandlerFunc) { s.mux.HandleFunc(pattern, f) }
+
+// Use appends middleware that wraps every route (after the kit's own).
+func (s *Service) Use(mw ...httpx.Middleware) { s.middleware = append(s.middleware, mw...) }
+
+// GRPC returns the gRPC server, creating it on first use. Register services
+// on it before Run; the listener starts only if this was called.
+func (s *Service) GRPC() *grpcx.Server {
+	if s.grpcSrv == nil {
+		s.grpcSrv = grpcx.NewServer(grpcx.ServerOptions{
+			Service: s.Name, TLS: s.ServerTLS, InternalToken: s.Config.InternalToken,
+			Logger: s.Log, Registry: s.Metrics,
+		})
+	}
+	return s.grpcSrv
+}
+
+// Client returns an HTTP client for another service whose base URL is in
+// <NAME>_URL (for example "user-service" reads USER_SERVICE_URL).
+func (s *Service) Client(target string, opts ...func(*svcclient.Options)) (*svcclient.Client, error) {
+	v := EnvName(target) + "_URL"
+	base := s.Env.String(v, "")
+	if base == "" {
+		return nil, fmt.Errorf("service: %s is not set", v)
+	}
+	o := svcclient.Options{Name: target, BaseURL: base, TLS: s.ClientTLS, InternalToken: s.Config.InternalToken}
+	for _, fn := range opts {
+		fn(&o)
+	}
+	return svcclient.New(o)
+}
+
+// Dial returns a gRPC connection to another service whose address is in
+// <NAME>_GRPC (for example "user-service" reads USER_SERVICE_GRPC).
+func (s *Service) Dial(target string) (*grpc.ClientConn, error) {
+	v := EnvName(target) + "_GRPC"
+	addr := s.Env.String(v, "")
+	if addr == "" {
+		return nil, fmt.Errorf("service: %s is not set", v)
+	}
+	conn, err := grpcx.Dial(addr, grpcx.ClientOptions{TLS: s.ClientTLS, InternalToken: s.Config.InternalToken})
+	if err != nil {
+		return nil, err
+	}
+	s.OnShutdown(func(context.Context) error { return conn.Close() })
+	return conn, nil
+}
+
+// Subscribe consumes topic with this service's name as the consumer group,
+// so every instance of the service shares the work.
+func (s *Service) Subscribe(topic string, h bus.Handler, opts ...bus.SubscribeOption) error {
+	return s.Bus.Subscribe(s.ctx, topic, s.Name, h, opts...)
+}
+
+// Publish marshals v as JSON and publishes it to topic.
+func (s *Service) Publish(ctx context.Context, topic string, v any, opts ...bus.PublishOption) (string, error) {
+	return bus.PublishJSON(ctx, s.Bus, topic, v, opts...)
+}
+
+// OnShutdown registers fn to run during shutdown, after listeners stop, in
+// reverse registration order.
+func (s *Service) OnShutdown(fn func(ctx context.Context) error) {
+	s.closers = append(s.closers, fn)
+}
+
+// Handler is the full HTTP handler (kit middleware + routes). Useful for
+// tests with httptest.
+func (s *Service) Handler() http.Handler {
+	root := http.NewServeMux()
+	root.Handle("GET /healthz", s.Health.Live())
+	if !s.opts.public {
+		// An internet-facing listener never exposes readiness details or
+		// metrics; those move to the admin listener (AdminHandler).
+		root.Handle("GET /readyz", s.Health.Ready())
+		root.Handle("GET /metrics", s.Metrics.Handler())
+	}
+	inner := httpx.Chain(s.mux, s.middleware...)
+	root.Handle("/", inner)
+	// Recover sits inside the metrics layer so a recovered panic is counted
+	// as the 500 it becomes.
+	return httpx.Chain(root,
+		httpx.RequestID(),
+		httpx.SecurityHeaders(),
+		s.httpMetric.Middleware(s.Name),
+		httpx.Recover(s.Log),
+		httpx.MaxBytes(1<<20, 10<<20, s.opts.largeBody...),
+	)
+}
+
+// AdminHandler serves /healthz, /readyz and /metrics for an internet-facing
+// service, on ADMIN_PORT (default 9100), which must stay on the internal
+// network.
+func (s *Service) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /healthz", s.Health.Live())
+	mux.Handle("GET /readyz", s.Health.Ready())
+	mux.Handle("GET /metrics", s.Metrics.Handler())
+	return mux
+}
+
+func (s *Service) newHTTPServer(h http.Handler, tlsCfg *tls.Config) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		// Bounds slow uploads (slowloris on the body). WebSocket and SSE
+		// connections are unaffected once hijacked or streaming responses.
+		ReadTimeout:    s.Config.ReadTimeout,
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 64 << 10,
+		TLSConfig:      tlsCfg,
+		ErrorLog:       slog.NewLogLogger(s.Log.Handler(), slog.LevelWarn),
+	}
+}
+
+// Start opens the listeners and serves in the background.
+func (s *Service) Start() error {
+	ln, err := net.Listen("tcp", s.Config.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("service: listen %s: %w", s.Config.HTTPAddr, err)
+	}
+	s.httpLn = ln
+	s.httpSrv = s.newHTTPServer(s.Handler(), s.ServerTLS)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		var err error
+		if s.ServerTLS != nil {
+			err = s.httpSrv.ServeTLS(ln, "", "")
+		} else {
+			err = s.httpSrv.Serve(ln)
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.serveErr <- fmt.Errorf("http: %w", err)
+		}
+	}()
+	transport := "plain"
+	if s.ServerTLS != nil {
+		transport = "tls"
+		if s.ServerTLS.ClientAuth == tls.RequireAndVerifyClientCert {
+			transport = "mtls"
+		}
+	}
+	s.Log.Info("http listening", slog.String("addr", ln.Addr().String()), slog.String("transport", transport))
+
+	if s.opts.public {
+		// The admin listener is internal: it uses the service's own mTLS
+		// policy, never the public certificate.
+		internalTLS, err := tlsx.ServerConfig(s.Config.TLS, s.Config.Dev)
+		if err != nil {
+			_ = s.httpSrv.Close()
+			return err
+		}
+		al, err := net.Listen("tcp", s.Config.AdminAddr)
+		if err != nil {
+			_ = s.httpSrv.Close()
+			return fmt.Errorf("service: listen %s: %w", s.Config.AdminAddr, err)
+		}
+		s.adminLn = al
+		s.adminSrv = s.newHTTPServer(s.AdminHandler(), internalTLS)
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			var err error
+			if internalTLS != nil {
+				err = s.adminSrv.ServeTLS(al, "", "")
+			} else {
+				err = s.adminSrv.Serve(al)
+			}
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.serveErr <- fmt.Errorf("admin: %w", err)
+			}
+		}()
+		s.Log.Info("admin listening (probes, metrics)", slog.String("addr", al.Addr().String()))
+	}
+
+	if s.grpcSrv != nil {
+		gl, err := net.Listen("tcp", s.Config.GRPCAddr)
+		if err != nil {
+			_ = s.httpSrv.Close()
+			return fmt.Errorf("service: listen %s: %w", s.Config.GRPCAddr, err)
+		}
+		s.grpcLn = gl
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			if err := s.grpcSrv.Serve(gl); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+				s.serveErr <- fmt.Errorf("grpc: %w", err)
+			}
+		}()
+		s.Log.Info("grpc listening", slog.String("addr", gl.Addr().String()))
+	}
+	return nil
+}
+
+// Addr is the bound HTTP address (useful with PORT=0 in tests).
+func (s *Service) Addr() string {
+	if s.httpLn == nil {
+		return ""
+	}
+	return s.httpLn.Addr().String()
+}
+
+// AdminAddr is the bound admin address (public services only), or "".
+func (s *Service) AdminAddr() string {
+	if s.adminLn == nil {
+		return ""
+	}
+	return s.adminLn.Addr().String()
+}
+
+// GRPCAddr is the bound gRPC address, or "".
+func (s *Service) GRPCAddr() string {
+	if s.grpcLn == nil {
+		return ""
+	}
+	return s.grpcLn.Addr().String()
+}
+
+// Shutdown drains and stops the service: readiness fails, the drain delay
+// passes, listeners stop accepting and wait for in-flight work, consumers
+// stop, and dependencies close.
+func (s *Service) Shutdown(ctx context.Context) error {
+	s.Health.Drain()
+	if s.Config.DrainDelay > 0 {
+		select {
+		case <-time.After(s.Config.DrainDelay):
+		case <-ctx.Done():
+		}
+	}
+	var errs []error
+	if s.httpSrv != nil {
+		if err := s.httpSrv.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.adminSrv != nil {
+		if err := s.adminSrv.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.grpcSrv != nil {
+		s.grpcSrv.Health.Shutdown()
+		done := make(chan struct{})
+		go func() { s.grpcSrv.GracefulStop(); close(done) }()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			s.grpcSrv.Stop()
+		}
+	}
+	s.cancel()
+	if s.Bus != nil {
+		if err := s.Bus.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, s.shutdownDeps(ctx)...)
+	s.Audit.Close(ctx)
+	s.wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (s *Service) shutdownDeps(ctx context.Context) []error {
+	var errs []error
+	for i := len(s.closers) - 1; i >= 0; i-- {
+		if err := s.closers[i](ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	s.closers = nil
+	if s.Redis != nil {
+		if err := s.Redis.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.Redis = nil
+	}
+	return errs
+}
+
+// Run starts the service and blocks until SIGINT/SIGTERM or a listener
+// failure, then shuts down gracefully.
+func (s *Service) Run() error {
+	if err := s.Start(); err != nil {
+		return err
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	var runErr error
+	select {
+	case got := <-sig:
+		s.Log.Info("shutting down", slog.String("signal", got.String()))
+	case runErr = <-s.serveErr:
+		s.Log.Error("listener failed, shutting down", slog.String("error", runErr.Error()))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.Config.ShutdownTimeout)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		s.Log.Error("shutdown incomplete", slog.String("error", err.Error()))
+	}
+	s.Log.Info("stopped")
+	return runErr
+}
+
+// probe calls /healthz of the service running in this container. It reads
+// only PORT and whether TLS files are configured; it is the container health
+// check, so it must work without the service's other dependencies.
+func probe() int {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		fmt.Fprintln(os.Stderr, "healthcheck: PORT must be a number between 1 and 65535")
+		return 1
+	}
+	scheme := "http"
+	tr := &http.Transport{}
+	files := tlsx.Files{Cert: os.Getenv("TLS_CERT_PATH"), Key: os.Getenv("TLS_KEY_PATH"), CA: os.Getenv("TLS_CA_PATH")}
+	if pub := os.Getenv("PUBLIC_TLS_CERT_PATH"); pub != "" {
+		scheme = "https"
+		// #nosec G402 -- loopback probe of this same process; the certificate
+		// names the public host, not localhost.
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
+	} else if mode, _ := files.Mode(); mode != tlsx.Plain {
+		scheme = "https"
+		cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		if mode == tlsx.Mutual {
+			if c, err := tlsx.LoadClientTLSConfig(files.Cert, files.Key, files.CA); err == nil {
+				cfg = c
+			}
+		}
+		// #nosec G402 -- loopback probe of this same process; service
+		// certificates name the service host, not localhost.
+		cfg.InsecureSkipVerify = true
+		tr.TLSClientConfig = cfg
+	}
+	client := &http.Client{Timeout: 3 * time.Second, Transport: tr}
+	// #nosec G704 -- fixed loopback host and path; the port is validated above.
+	resp, err := client.Get(scheme + "://127.0.0.1:" + port + "/healthz")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "healthcheck:", err)
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(os.Stderr, "healthcheck: status", resp.StatusCode)
+		return 1
+	}
+	return 0
+}
+
+// Main is the whole main function of a service: it handles -check-env
+// (validate configuration and exit), builds the service, runs setup to
+// register routes/subscriptions, and runs until stopped.
+func Main(name string, setup func(*Service) error, opts ...Option) {
+	checkEnv := flag.Bool("check-env", false, "validate the environment and exit")
+	healthcheck := flag.Bool("healthcheck", false, "probe this service's /healthz on localhost and exit 0 if healthy (container HEALTHCHECK)")
+	flag.Parse()
+	if *healthcheck {
+		os.Exit(probe())
+	}
+	if *checkEnv {
+		env := config.FromOS()
+		_ = LoadConfig(name, env)
+		if err := env.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "check-env: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("check-env: ok")
+		os.Exit(0)
+	}
+	s, err := New(name, opts...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", name, err)
+		os.Exit(1)
+	}
+	if setup != nil {
+		if err := setup(s); err != nil {
+			s.Log.Error("setup failed", slog.String("error", err.Error()))
+			_ = s.Shutdown(context.Background())
+			os.Exit(1)
+		}
+	}
+	if err := s.Run(); err != nil {
+		os.Exit(1)
+	}
+}
