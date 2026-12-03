@@ -139,3 +139,19 @@ func TestOriginPolicy(t *testing.T) {
 	}
 	_ = c.Close()
 }
+
+func TestSubprotocolNegotiation(t *testing.T) {
+	h := NewHub(Options{Subprotocols: []string{"app-auth"}})
+	defer h.Close()
+	srv := serve(t, h)
+	u := "ws" + strings.TrimPrefix(srv.URL, "http") + "/?u=sp"
+	d := websocket.Dialer{Subprotocols: []string{"app-auth", "opaque-token"}}
+	c, resp, err := d.Dial(u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if got := resp.Header.Get("Sec-WebSocket-Protocol"); got != "app-auth" {
+		t.Fatalf("negotiated %q, want app-auth", got)
+	}
+}

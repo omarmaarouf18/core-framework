@@ -41,6 +41,11 @@ type Options struct {
 	// connect from. Empty allows requests without an Origin header only
 	// (native mobile and server clients).
 	AllowedOrigins []string
+	// Subprotocols the server accepts, in preference order. When a client
+	// offers one of them in Sec-WebSocket-Protocol, the handshake selects it
+	// (browsers cannot set headers, so some clients carry credentials that
+	// way). Empty means no subprotocol is negotiated.
+	Subprotocols []string
 	// ChannelPrefix for Redis Pub/Sub channels (default "ws:").
 	ChannelPrefix string
 	// AccountEvents is the jwt revocation channel (default
@@ -127,7 +132,7 @@ func NewHub(o Options) *Hub {
 		conns:    map[*Conn]struct{}{},
 		done:     make(chan struct{}),
 	}
-	h.upgrader = websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096, CheckOrigin: h.checkOrigin}
+	h.upgrader = websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096, CheckOrigin: h.checkOrigin, Subprotocols: o.Subprotocols}
 	if o.Redis != nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.cancel = cancel
