@@ -44,6 +44,12 @@ Actions are pinned to full commit SHAs with the version in a comment; dependabot
   `make release`, skips the gate for delete-only pushes, and otherwise runs the gate unless the exact
   working tree already has a stamp.
 
+## Updating dependencies
+
+`bash scripts/update-deps.sh` (needs network) upgrades every module with `go get -u`, applies the
+pins it documents, tidies, and runs the version guard. Then `make check` and commit the go.mod and
+go.sum changes. Dependabot opens the same updates weekly as pull requests.
+
 ## Bumping a tool
 
 Edit `tools/versions.env` (pin rule: a release at least 14 days old). For `GO_VERSION`, also update the

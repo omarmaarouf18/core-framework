@@ -30,11 +30,13 @@ if { [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; } ||
 	sed 's/^/  /' "$err"
 	exit 1
 fi
+# One line per vulnerability: id, vulnerable module@version, fixed version.
 found=$(printf '%s\n' "$out" | jq -r --arg p "$PREFIX" \
-	'select(.finding != null and (.finding.trace | any(.package != null and (.package | startswith($p))))) | .finding.osv' | sort -u)
+	'select(.finding != null and (.finding.trace | any(.package != null and (.package | startswith($p)))))
+	 | "\(.finding.osv)  \(.finding.trace[0].module)@\(.finding.trace[0].version // "?")  fixed in \(.finding.fixed_version // "no fix yet")"' | sort -u)
 if [ -n "$found" ]; then
-	echo "BLOCKED: reachable vulnerabilities in $mod:"
-	printf '  %s\n' $found
+	echo "BLOCKED: reachable vulnerabilities in $mod (run scripts/update-deps.sh):"
+	printf '%s\n' "$found" | sed 's/^/  /'
 	echo "  details: (cd $mod && govulncheck ./...)"
 	exit 1
 fi
