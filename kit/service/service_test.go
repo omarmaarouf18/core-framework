@@ -2,17 +2,13 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/omarmaarouf18/weft/kit/bus"
 	"github.com/omarmaarouf18/weft/kit/httpx"
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -136,60 +132,18 @@ func TestBodyLimit(t *testing.T) {
 func TestProductionRefusesUnsafeConfig(t *testing.T) {
 	_, err := New("orders", WithGetenv(envOf(map[string]string{
 		"APP_ENV": "production", "INTERNAL_SERVICE_TOKEN": "short",
-	})), RequireMongo(), RequireRedis(), WithRegistry(obs.NewRegistry()))
+	})), WithRegistry(obs.NewRegistry()))
 	if err == nil {
 		t.Fatal("expected configuration errors")
 	}
 	msg := err.Error()
-	for _, want := range []string{"MONGO_URI", "REDIS_URI", "INTERNAL_SERVICE_TOKEN", "mutual TLS"} {
+	for _, want := range []string{"INTERNAL_SERVICE_TOKEN", "mutual TLS"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error does not mention %s:\n%s", want, msg)
 		}
 	}
 	if strings.Contains(msg, "short") {
 		t.Error("error leaks the secret value")
-	}
-}
-
-func TestBusOverRedisAndShutdownOrder(t *testing.T) {
-	mr := miniredis.RunT(t)
-	s := newTestService(t, map[string]string{"REDIS_URI": "redis://" + mr.Addr()})
-	if _, ok := s.Bus.(*bus.Redis); !ok {
-		t.Fatalf("bus is %T, want *bus.Redis", s.Bus)
-	}
-	var got atomic.Value
-	if err := s.Subscribe("orders.created", func(_ context.Context, m bus.Message) error {
-		got.Store(string(m.Data))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var closed atomic.Bool
-	s.OnShutdown(func(context.Context) error { closed.Store(true); return nil })
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Publish(context.Background(), "orders.created", map[string]string{"id": "o1"}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for got.Load() == nil && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if v, _ := got.Load().(string); v != `{"id":"o1"}` {
-		t.Fatalf("received %q", v)
-	}
-	resp, body := get(t, "http://"+local(s.Addr())+"/readyz")
-	var rd struct{ Checks map[string]string }
-	_ = json.Unmarshal([]byte(body), &rd)
-	if resp.StatusCode != 200 || rd.Checks["redis"] != "ok" {
-		t.Fatalf("readyz with redis: %d %s", resp.StatusCode, body)
-	}
-	if err := s.Shutdown(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if !closed.Load() {
-		t.Fatal("OnShutdown hook did not run")
 	}
 }
 

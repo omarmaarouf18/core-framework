@@ -1,359 +1,197 @@
+// Package ratelimit protects endpoints from floods and brute force. Three
+// limiters cover the usual cases, each a fixed Policy over a Store:
+//
+//   - RateLimiter: N requests per window, then a doubling lockout (30 s up
+//     to 5 min) after which the budget restarts.
+//   - AuthRateLimiter: failed logins or OTPs; from the 5th failure every
+//     further failure locks longer (30 s doubling to 5 min).
+//   - ReviewerRateLimiter: three failures lock for 5 min.
+//
+// Every limiter fails closed: without a Store, or when the Store errors,
+// the request is denied. The core provides MemoryStore (one process);
+// drivers provide shared stores (drivers/redis).
 package ratelimit
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log"
-	"os"
 	"time"
-
-	"github.com/omarmaarouf18/weft/kit/redisx"
-	"github.com/redis/go-redis/v9"
 )
 
-// ErrNoRedisClient marks a rate limiter that has no Redis client at all
-// (Redis was unreachable when the service started). Such a limiter cannot
-// evaluate the request, so it fails closed: the request is denied and the
-// caller is told why, instead of the limiter panicking on the nil client.
-var ErrNoRedisClient = errors.New("ratelimit: redis client is not available")
+// opTimeout bounds one store call.
+const opTimeout = 2 * time.Second
 
-// NewRedisClient connects to Redis (Sentinel-aware). Deprecated: use
-// redisx.Connect.
-func NewRedisClient(redisURI string) (*redis.Client, error) {
-	return redisx.Connect(context.Background(), redisURI, os.Getenv)
+func call[T any](fn func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
+	defer cancel()
+	return fn(ctx)
 }
 
-// NewRedisClientFromEnv is NewRedisClient with a custom getenv. Deprecated:
-// use redisx.Connect.
-func NewRedisClientFromEnv(redisURI string, getenv func(string) string) (*redis.Client, error) {
-	return redisx.Connect(context.Background(), redisURI, getenv)
-}
-
-// RateLimiter is a Redis-backed sliding window rate limiter with exponential backoff lockout.
+// RateLimiter allows limit events per window per key.
 type RateLimiter struct {
-	client *redis.Client
-	limit  int
-	window time.Duration
-	cap    int
+	store  Store
+	policy Policy
 	prefix string
 }
 
-func NewRateLimiter(client *redis.Client, limit int, window time.Duration, prefix string) *RateLimiter {
+// NewRateLimiter limits each key to limit events per window. prefix keeps
+// different limiters apart in a shared store. A nil store fails closed.
+func NewRateLimiter(store Store, limit int, window time.Duration, prefix string) *RateLimiter {
 	return &RateLimiter{
-		client: client,
-		limit:  limit,
-		window: window,
-		cap:    300,
+		store:  store,
+		policy: Policy{Limit: limit, Window: window, Lockout: 30 * time.Second, MaxLockout: 5 * time.Minute},
 		prefix: prefix,
 	}
 }
 
-const checkAndRecordScript = `
-local countKey = KEYS[1]
-local lockoutKey = KEYS[2]
-
-local limit = tonumber(ARGV[1])
-local window = tonumber(ARGV[2])
-local cap = tonumber(ARGV[3])
-
--- 1. Check if locked out
-local lockoutTTL = redis.call('TTL', lockoutKey)
-if lockoutTTL > 0 then
-    return {1, lockoutTTL}
-end
-
--- 2. Increment count
-local count = redis.call('INCR', countKey)
-redis.call('EXPIRE', countKey, window)
-
--- 3. Check if limit exceeded
-if count > limit then
-    -- Reset the counter so the client starts with a clean budget when the
-    -- lockout expires. Without this, a client that crosses the threshold
-    -- resumes ABOVE the limit after a short (sub-window) lockout and is
-    -- instantly re-locked with an exponentially longer penalty — an
-    -- escalation spiral that persists for as long as it keeps using the app.
-    redis.call('DEL', countKey)
-    local diff = count - limit - 1
-    local backoff = 30 * (2 ^ diff)
-    if backoff > cap then
-        backoff = cap
-    end
-    redis.call('SET', lockoutKey, '1', 'EX', math.floor(backoff))
-    return {1, math.floor(backoff)}
-end
-
-return {0, 0}
-`
-
-// CheckAndRecord evaluates the sliding window for key and records the hit.
-// It fails closed: an unreachable Redis denies the request. A limiter without
-// a Redis client denies it too (see ErrNoRedisClient); use
-// CheckAndRecordDetailed when the caller has to tell "rate limited" apart
-// from "the limiter could not run".
+// CheckAndRecord counts one event for key and reports whether it is over
+// the limit, with the time to wait. It fails closed: a missing or failing
+// store denies the request for 30 s. An empty key is never limited.
 func (rl *RateLimiter) CheckAndRecord(key string) (bool, time.Duration) {
 	limited, ttl, _ := rl.CheckAndRecordDetailed(key)
 	return limited, ttl
 }
 
-// CheckAndRecordDetailed is CheckAndRecord plus the reason the request was
-// denied. The error is non-nil only when the limiter could not evaluate the
-// request at all, because it has no Redis client (ErrNoRedisClient); the
-// request is denied in that case as well (fail closed). A plain rate limit
-// hit and a Redis error keep the historical (limited, ttl) answer with a nil
-// error, so existing callers see no change.
+// CheckAndRecordDetailed is CheckAndRecord plus ErrNoStore when the
+// limiter has no store at all, so callers can tell "rate limited" from
+// "the limiter could not run". A store error still denies with a nil error.
 func (rl *RateLimiter) CheckAndRecordDetailed(key string) (bool, time.Duration, error) {
 	if key == "" {
 		return false, 0, nil
 	}
-
-	if rl == nil || rl.client == nil {
-		// FAIL CLOSED: without Redis the budget cannot be evaluated.
-		log.Printf("[SECURITY CRITICAL] Redis rate limiter unavailable (FAIL CLOSED): %v", ErrNoRedisClient)
-		return true, 30 * time.Second, ErrNoRedisClient
+	if rl == nil || rl.store == nil {
+		log.Printf("[SECURITY CRITICAL] rate limiter has no store (FAIL CLOSED)")
+		return true, 30 * time.Second, ErrNoStore
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	countKey := fmt.Sprintf("ratelimit:%s:count:%s", rl.prefix, key)
-	lockoutKey := fmt.Sprintf("ratelimit:%s:lockout:%s", rl.prefix, key)
-
-	res, err := rl.client.Eval(ctx, checkAndRecordScript, []string{countKey, lockoutKey}, rl.limit, int(rl.window.Seconds()), rl.cap).Result()
+	r, err := call(func(ctx context.Context) (Result, error) { return rl.store.Allow(ctx, rl.prefix+":"+key, rl.policy) })
 	if err != nil {
-		// FAIL CLOSED: Log critical error and block request
-		log.Printf("[SECURITY CRITICAL] Redis rate limiter error (FAIL CLOSED): %v. Restricting traffic for key: %s", err, key)
+		log.Printf("[SECURITY CRITICAL] rate limiter store error (FAIL CLOSED): %v", err)
 		return true, 30 * time.Second, nil
 	}
-
-	results, ok := res.([]interface{})
-	if !ok || len(results) < 2 {
-		log.Printf("[SECURITY CRITICAL] Unexpected rate limiter response: %v. Fail closed for key: %s", res, key)
-		return true, 30 * time.Second, nil
-	}
-
-	limited := results[0].(int64) == 1
-	ttl := results[1].(int64)
-
-	return limited, time.Duration(ttl) * time.Second, nil
+	return r.Locked, r.RetryAfter, nil
 }
 
-// AuthRateLimiter is a Redis-backed dual-key lockout tracker (IP + email).
+// AuthRateLimiter locks a key after repeated failures, longer each time.
 type AuthRateLimiter struct {
-	client *redis.Client
-	cap    int
+	store  Store
+	policy Policy
 	prefix string
 }
 
-func NewAuthRateLimiter(client *redis.Client, prefix string) *AuthRateLimiter {
+// NewAuthRateLimiter builds the failed-attempt limiter (lock from the 5th
+// failure, 30 s doubling to 5 min, failures remembered 24 h).
+func NewAuthRateLimiter(store Store, prefix string) *AuthRateLimiter {
 	return &AuthRateLimiter{
-		client: client,
-		cap:    300,
+		store:  store,
+		policy: Policy{Limit: 4, Window: 24 * time.Hour, Lockout: 30 * time.Second, MaxLockout: 5 * time.Minute, KeepCount: true},
 		prefix: prefix,
 	}
 }
 
-const recordFailureScript = `
-local countKey = KEYS[1]
-local lockoutKey = KEYS[2]
-local cap = tonumber(ARGV[1])
-
-local count = redis.call('INCR', countKey)
-redis.call('EXPIRE', countKey, 86400) -- 24h TTL for count
-
-if count >= 5 then
-    local diff = count - 5
-    local backoff = 30 * (2 ^ diff)
-    if backoff > cap then
-        backoff = cap
-    end
-    redis.call('SET', lockoutKey, '1', 'EX', math.floor(backoff))
-    return math.floor(backoff)
-end
-return 0
-`
-
+// IsLocked reports whether key is locked and for how long. It fails closed
+// (locked for 5 min) when the store is missing or fails.
 func (rl *AuthRateLimiter) IsLocked(key string) (bool, time.Duration) {
-	if key == "" {
-		return false, 0
+	if rl == nil {
+		return isLocked(nil, "", key, 5*time.Minute)
 	}
-	if rl == nil || rl.client == nil {
-		// FAIL CLOSED: without Redis the lockout state is unknown.
-		log.Printf("[SECURITY CRITICAL] Redis auth rate limiter unavailable (FAIL CLOSED): %v", ErrNoRedisClient)
-		return true, 5 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	lockoutKey := fmt.Sprintf("ratelimit:%s:lockout:%s", rl.prefix, key)
-	ttl, err := rl.client.TTL(ctx, lockoutKey).Result()
-	if err != nil {
-		log.Printf("[SECURITY CRITICAL] Redis IsLocked check error (FAIL CLOSED): %v. Locking key: %s", err, key)
-		return true, 5 * time.Minute
-	}
-
-	if ttl > 0 {
-		return true, ttl
-	}
-	return false, 0
+	return isLocked(rl.store, rl.prefix, key, 5*time.Minute)
 }
 
+// RecordFailure counts a failure and returns the lockout it caused (0 when
+// still under the limit). It fails closed with 5 min.
 func (rl *AuthRateLimiter) RecordFailure(key string) time.Duration {
-	if key == "" {
-		return 0
+	if rl == nil {
+		return recordFailure(nil, Policy{}, "", key, 5*time.Minute)
 	}
-	if rl == nil || rl.client == nil {
-		// FAIL CLOSED: without Redis the failure cannot be recorded.
-		log.Printf("[SECURITY CRITICAL] Redis auth rate limiter unavailable (FAIL CLOSED): %v", ErrNoRedisClient)
-		return 5 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	countKey := fmt.Sprintf("ratelimit:%s:count:%s", rl.prefix, key)
-	lockoutKey := fmt.Sprintf("ratelimit:%s:lockout:%s", rl.prefix, key)
-
-	res, err := rl.client.Eval(ctx, recordFailureScript, []string{countKey, lockoutKey}, rl.cap).Result()
-	if err != nil {
-		log.Printf("[SECURITY CRITICAL] Redis RecordFailure error (FAIL CLOSED): %v. Enforcing lockout for key: %s", err, key)
-		return 5 * time.Minute
-	}
-
-	backoffSec, ok := res.(int64)
-	if !ok {
-		log.Printf("[SECURITY CRITICAL] Unexpected RecordFailure response: %v. Fail closed for key: %s", res, key)
-		return 5 * time.Minute
-	}
-
-	return time.Duration(backoffSec) * time.Second
+	return recordFailure(rl.store, rl.policy, rl.prefix, key, 5*time.Minute)
 }
 
+// Reset forgets key's failures (call it after a success).
 func (rl *AuthRateLimiter) Reset(key string) {
-	if key == "" || rl == nil || rl.client == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	countKey := fmt.Sprintf("ratelimit:%s:count:%s", rl.prefix, key)
-	lockoutKey := fmt.Sprintf("ratelimit:%s:lockout:%s", rl.prefix, key)
-
-	_, err := rl.client.Del(ctx, countKey, lockoutKey).Result()
-	if err != nil {
-		log.Printf("[ERROR] Failed to reset rate limiter keys in Redis: %v", err)
+	if rl != nil {
+		reset(rl.store, rl.prefix, key)
 	}
 }
 
-// ReviewerRateLimiter enforces a strict 3 failed attempts -> 5-minute lockout
-// policy for reviewer console authentication, resetting the attempt counter
-// upon lockout engage to prevent escalating-lockout spirals.
+// ReviewerRateLimiter locks a key for a fixed time after a few failures.
 type ReviewerRateLimiter struct {
-	client     *redis.Client
-	threshold  int
-	lockoutTTL time.Duration
-	prefix     string
+	store  Store
+	policy Policy
+	prefix string
 }
 
-// NewReviewerRateLimiter creates a reviewer authentication rate limiter with a 3-attempt threshold and 5-minute lockout.
-func NewReviewerRateLimiter(client *redis.Client, prefix string) *ReviewerRateLimiter {
+// NewReviewerRateLimiter locks a key for 5 min after 3 failures.
+func NewReviewerRateLimiter(store Store, prefix string) *ReviewerRateLimiter {
 	return &ReviewerRateLimiter{
-		client:     client,
-		threshold:  3,
-		lockoutTTL: 5 * time.Minute,
-		prefix:     prefix,
+		store:  store,
+		policy: Policy{Limit: 2, Window: 24 * time.Hour, Lockout: 5 * time.Minute, MaxLockout: 5 * time.Minute},
+		prefix: prefix,
 	}
 }
 
-const reviewerRecordFailureScript = `
-local countKey = KEYS[1]
-local lockoutKey = KEYS[2]
-local threshold = tonumber(ARGV[1])
-local lockoutSec = tonumber(ARGV[2])
-
-local count = redis.call('INCR', countKey)
-redis.call('EXPIRE', countKey, 86400) -- 24h TTL for count
-
-if count >= threshold then
-    -- Reset the counter so the client starts with a clean budget when the
-    -- lockout expires, matching the escalating-lockout prevention pattern.
-    redis.call('DEL', countKey)
-    redis.call('SET', lockoutKey, '1', 'EX', lockoutSec)
-    return lockoutSec
-end
-return 0
-`
-
-// IsLocked checks if a reviewer key (IP or token hash) is currently locked out.
+// IsLocked reports whether key is locked; fails closed with 5 min.
 func (rl *ReviewerRateLimiter) IsLocked(key string) (bool, time.Duration) {
+	if rl == nil {
+		return isLocked(nil, "", key, 5*time.Minute)
+	}
+	return isLocked(rl.store, rl.prefix, key, rl.policy.Lockout)
+}
+
+// RecordFailure counts a failure and returns the lockout it caused.
+func (rl *ReviewerRateLimiter) RecordFailure(key string) time.Duration {
+	if rl == nil {
+		return recordFailure(nil, Policy{}, "", key, 5*time.Minute)
+	}
+	return recordFailure(rl.store, rl.policy, rl.prefix, key, rl.policy.Lockout)
+}
+
+// Reset forgets key's failures.
+func (rl *ReviewerRateLimiter) Reset(key string) {
+	if rl != nil {
+		reset(rl.store, rl.prefix, key)
+	}
+}
+
+func isLocked(s Store, prefix, key string, failClosed time.Duration) (bool, time.Duration) {
 	if key == "" {
 		return false, 0
 	}
-	if rl == nil || rl.client == nil {
-		// FAIL CLOSED: without Redis the lockout state is unknown.
-		log.Printf("[SECURITY CRITICAL] Redis reviewer rate limiter unavailable (FAIL CLOSED): %v", ErrNoRedisClient)
-		return true, 5 * time.Minute
+	if s == nil {
+		log.Printf("[SECURITY CRITICAL] lockout limiter has no store (FAIL CLOSED)")
+		return true, failClosed
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	lockoutKey := fmt.Sprintf("ratelimit:%s:lockout:%s", rl.prefix, key)
-	ttl, err := rl.client.TTL(ctx, lockoutKey).Result()
+	d, err := call(func(ctx context.Context) (time.Duration, error) { return s.Locked(ctx, prefix+":"+key) })
 	if err != nil {
-		log.Printf("[SECURITY CRITICAL] Redis ReviewerRateLimiter IsLocked check error (FAIL CLOSED): %v. Locking key: %s", err, key)
-		return true, rl.lockoutTTL
+		log.Printf("[SECURITY CRITICAL] lockout check failed (FAIL CLOSED): %v", err)
+		return true, failClosed
 	}
-
-	if ttl > 0 {
-		return true, ttl
-	}
-	return false, 0
+	return d > 0, d
 }
 
-// RecordFailure increments the failure count for a reviewer key and returns the lockout duration if locked.
-func (rl *ReviewerRateLimiter) RecordFailure(key string) time.Duration {
+func recordFailure(s Store, p Policy, prefix, key string, failClosed time.Duration) time.Duration {
 	if key == "" {
 		return 0
 	}
-	if rl == nil || rl.client == nil {
-		// FAIL CLOSED: without Redis the failure cannot be recorded.
-		log.Printf("[SECURITY CRITICAL] Redis reviewer rate limiter unavailable (FAIL CLOSED): %v", ErrNoRedisClient)
-		return 5 * time.Minute
+	if s == nil {
+		log.Printf("[SECURITY CRITICAL] lockout limiter has no store (FAIL CLOSED)")
+		return failClosed
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	countKey := fmt.Sprintf("ratelimit:%s:count:%s", rl.prefix, key)
-	lockoutKey := fmt.Sprintf("ratelimit:%s:lockout:%s", rl.prefix, key)
-
-	res, err := rl.client.Eval(ctx, reviewerRecordFailureScript, []string{countKey, lockoutKey}, rl.threshold, int(rl.lockoutTTL.Seconds())).Result()
+	r, err := call(func(ctx context.Context) (Result, error) { return s.Record(ctx, prefix+":"+key, p) })
 	if err != nil {
-		log.Printf("[SECURITY CRITICAL] Redis ReviewerRateLimiter RecordFailure error (FAIL CLOSED): %v. Enforcing lockout for key: %s", err, key)
-		return rl.lockoutTTL
+		log.Printf("[SECURITY CRITICAL] recording a failure failed (FAIL CLOSED): %v", err)
+		return failClosed
 	}
-
-	backoffSec, ok := res.(int64)
-	if !ok {
-		log.Printf("[SECURITY CRITICAL] Unexpected ReviewerRateLimiter RecordFailure response: %v. Fail closed for key: %s", res, key)
-		return rl.lockoutTTL
+	if !r.Locked {
+		return 0
 	}
-
-	return time.Duration(backoffSec) * time.Second
+	return r.RetryAfter
 }
 
-// Reset clears both the failure count and lockout status for a reviewer key upon successful auth.
-func (rl *ReviewerRateLimiter) Reset(key string) {
-	if key == "" || rl == nil || rl.client == nil {
+func reset(s Store, prefix, key string) {
+	if key == "" || s == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	countKey := fmt.Sprintf("ratelimit:%s:count:%s", rl.prefix, key)
-	lockoutKey := fmt.Sprintf("ratelimit:%s:lockout:%s", rl.prefix, key)
-
-	_, err := rl.client.Del(ctx, countKey, lockoutKey).Result()
-	if err != nil {
-		log.Printf("[ERROR] Failed to reset reviewer rate limiter keys in Redis: %v", err)
+	if _, err := call(func(ctx context.Context) (struct{}, error) { return struct{}{}, s.Reset(ctx, prefix+":"+key) }); err != nil {
+		log.Printf("[ERROR] resetting a rate limiter key failed: %v", err)
 	}
 }

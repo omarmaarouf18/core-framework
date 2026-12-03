@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/omarmaarouf18/weft/kit/mongox"
+	weftmongo "github.com/omarmaarouf18/weft/drivers/mongo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -23,7 +23,7 @@ func stores(t *testing.T) map[string]func() Store {
 	out["mongo"] = func() Store {
 		ctx := context.Background()
 		db := "chat_test_" + time.Now().Format("150405.000000")
-		client, database, err := mongox.Connect(ctx, uri, db)
+		client, database, err := weftmongo.Connect(ctx, uri, db)
 		if err != nil {
 			t.Fatal(err)
 		}

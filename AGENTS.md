@@ -6,11 +6,14 @@
 
 ## 1. What this project is
 
-**weft** is Omar's personal Go framework for microservices, extracted from `saas-core` and
-`elmetr-academy` so that every project shares one tested core instead of copies that drift apart.
+**weft** is a Go framework for microservices: one tested, stack-neutral core that every service
+shares, with infrastructure plugged in through drivers.
 
-- `kit/` — the library (one Go module): service bootstrap, config, JWT, auth middleware, event bus,
-  service client, gRPC, WebSockets, observability, rate limiting, resilience, TLS policy, storage.
+- `kit/` — the framework (one Go module): service bootstrap, config, capability interfaces with
+  in-memory implementations (bus, kv, pubsub, ratelimit), JWT, auth middleware, service client, gRPC,
+  WebSockets, observability, resilience, TLS policy, storage. It imports no database, cache or broker
+  client.
+- `drivers/<name>/` — one Go module per backend (`redis`, `mongo`), implementing the kit's interfaces.
 - `services/` — ready services run as they are: `gateway`, `auth`, `notification` (one Go module).
 - `examples/orders` — a complete example service.
 - `tools/weft` — the generator (`make new-service NAME=x`).
@@ -34,7 +37,7 @@ If a doc and the code disagree, **stop and ask** rather than guessing which one 
 ### 3.1 Security
 1. **Production is the default.** Only `APP_ENV=local|test` relaxes anything. Never add a relaxation
    that is not gated on `config.Env.Dev()`.
-2. **Fail closed.** If Redis or another check cannot run, deny the request (token revocation, rate
+2. **Fail closed.** If a store or another check cannot run, deny the request (token revocation, rate
    limits, lockouts). Never "skip the check when the store is down".
 3. **mTLS between services outside dev** on every listener and outbound call (`tlsx.ServerConfig`,
    `tlsx.ClientConfig`). Only the gateway's public listener is exempt (`service.PublicListener`).
@@ -56,15 +59,19 @@ If a doc and the code disagree, **stop and ask** rather than guessing which one 
 11. Bus handlers are idempotent; HTTP handlers check ownership and answer 404 (not 403) for other
     users' resources.
 12. `services/*` and `examples/*` use the kit; they never copy kit code.
+13. `kit` never imports an infrastructure client (database, cache, broker): it declares a capability
+    interface and drivers implement it (ADR 0005). Every implementation, memory included, passes the
+    capability's conformance suite (`bustest`, `kvtest`, `pubsubtest`, `ratelimittest`).
 
 ### 3.3 Compatibility
-13. `kit` is versioned (`kit/vX.Y.Z`). Breaking an exported API needs a minor bump before v1 and a
-    CHANGELOG entry under "Breaking".
+14. `kit` and every driver are versioned together (`kit/vX.Y.Z`, `drivers/<name>/vX.Y.Z`). Breaking an
+    exported API needs a minor bump before v1 and a CHANGELOG entry under "Breaking".
 
 ## 4. Repo map
 
 ```
-kit/            library module (see README package table)
+kit/            the framework module (see README package table)
+drivers/        one module per backend: redis, mongo
 services/       gateway, auth, notification (one module, package main each)
 examples/       orders: complete reference service
 ports/          existing services rebuilt on weft (saas-chat), with reports in docs/ports/
@@ -74,7 +81,8 @@ scripts/        gate, stamps, commit, release, tool install, smoke test
 tools/versions.env   pinned Go and gate tool versions
 .githooks/      pre-commit (stamp), pre-push (branch rules + gate)
 .github/        CI, images, release, dependabot
-docs/           ARCHITECTURE, SECURITY, WORKFLOW, CI_CD_AND_HOOKS, OPERATIONS, adr/, worklog/
+docs/           getting-started, ARCHITECTURE, drivers, configuration, SECURITY, OPERATIONS,
+                WORKFLOW, CI_CD_AND_HOOKS, adr/, worklog/
 ```
 
 ## 5. Build, run, gate

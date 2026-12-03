@@ -16,7 +16,7 @@ bash scripts/smoke.sh
 
 ```sh
 make check                                   # the full gate; stamps the tree
-make commit FILES="kit/bus/redis.go kit/bus/bus_test.go" MSG="fix(kit): ..."
+make commit FILES="kit/bus/memory.go kit/bus/bustest/bustest.go" MSG="fix(kit): ..."
 ```
 
 `make check` runs formatting, version drift, go.mod tidiness, build, vet, race tests, a generator

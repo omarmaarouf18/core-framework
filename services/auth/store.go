@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/omarmaarouf18/weft/kit/auth/jwt"
-	"github.com/redis/go-redis/v9"
+	"github.com/omarmaarouf18/weft/kit/kv"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -186,87 +186,28 @@ type KV interface {
 	DelIfExists(ctx context.Context, key string) (bool, error)
 }
 
-// RedisKV is KV on Redis.
-type RedisKV struct{ r *redis.Client }
+// storeKV adapts the kit's kv.Store (a driver's, or the dev stand-in) to KV.
+type storeKV struct{ s kv.Store }
 
-// NewRedisKV wraps rdb.
-func NewRedisKV(rdb *redis.Client) *RedisKV { return &RedisKV{r: rdb} }
-
-func (k *RedisKV) Set(ctx context.Context, key, val string, ttl time.Duration) error {
-	return k.r.Set(ctx, key, val, ttl).Err()
+func (k storeKV) Set(ctx context.Context, key, val string, ttl time.Duration) error {
+	return k.s.Set(ctx, key, []byte(val), ttl)
 }
-func (k *RedisKV) Keep(ctx context.Context, key, val string) error {
-	return k.r.SetArgs(ctx, key, val, redis.SetArgs{KeepTTL: true, Mode: "XX"}).Err()
+func (k storeKV) Keep(ctx context.Context, key, val string) error {
+	_, err := k.s.Replace(ctx, key, []byte(val))
+	return err
 }
-func (k *RedisKV) Get(ctx context.Context, key string) (string, error) {
-	v, err := k.r.Get(ctx, key).Result()
-	if errors.Is(err, redis.Nil) {
-		return "", errNoKey
+func (k storeKV) Get(ctx context.Context, key string) (string, error) {
+	v, ok, err := k.s.Get(ctx, key)
+	if err != nil {
+		return "", err
 	}
-	return v, err
-}
-func (k *RedisKV) Del(ctx context.Context, key string) error { return k.r.Del(ctx, key).Err() }
-func (k *RedisKV) DelIfExists(ctx context.Context, key string) (bool, error) {
-	n, err := k.r.Del(ctx, key).Result()
-	return n == 1, err
-}
-
-// MemoryKV is the dev KV.
-type MemoryKV struct {
-	mu sync.Mutex
-	m  map[string]memEntry
-}
-
-type memEntry struct {
-	v   string
-	exp time.Time
-}
-
-// NewMemoryKV builds an empty KV.
-func NewMemoryKV() *MemoryKV { return &MemoryKV{m: map[string]memEntry{}} }
-
-func (k *MemoryKV) live(key string) (memEntry, bool) {
-	e, ok := k.m[key]
-	if ok && time.Now().After(e.exp) {
-		delete(k.m, key)
-		return e, false
-	}
-	return e, ok
-}
-
-func (k *MemoryKV) Set(_ context.Context, key, val string, ttl time.Duration) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.m[key] = memEntry{v: val, exp: time.Now().Add(ttl)}
-	return nil
-}
-func (k *MemoryKV) Keep(_ context.Context, key, val string) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if e, ok := k.live(key); ok {
-		k.m[key] = memEntry{v: val, exp: e.exp}
-	}
-	return nil
-}
-func (k *MemoryKV) Get(_ context.Context, key string) (string, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	e, ok := k.live(key)
 	if !ok {
 		return "", errNoKey
 	}
-	return e.v, nil
+	return string(v), nil
 }
-func (k *MemoryKV) Del(_ context.Context, key string) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	delete(k.m, key)
-	return nil
-}
-func (k *MemoryKV) DelIfExists(_ context.Context, key string) (bool, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	_, ok := k.live(key)
-	delete(k.m, key)
-	return ok, nil
+func (k storeKV) Del(ctx context.Context, key string) error { return k.s.Delete(ctx, key) }
+func (k storeKV) DelIfExists(ctx context.Context, key string) (bool, error) {
+	_, ok, err := k.s.Take(ctx, key)
+	return ok, err
 }

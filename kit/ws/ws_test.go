@@ -2,15 +2,15 @@ package ws
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/gorilla/websocket"
-	"github.com/redis/go-redis/v9"
+	"github.com/omarmaarouf18/weft/kit/pubsub"
 )
 
 func serve(t *testing.T, h *Hub) *httptest.Server {
@@ -61,11 +61,9 @@ func waitConns(t *testing.T, h *Hub, n int) {
 }
 
 func TestCrossInstanceRoomsUsersAndRevocation(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer rdb.Close()
-	h1 := NewHub(Options{Redis: rdb})
-	h2 := NewHub(Options{Redis: rdb})
+	ps := pubsub.NewMemory(pubsub.MemoryOptions{}) // one broker, two instances
+	h1 := NewHub(Options{PubSub: ps})
+	h2 := NewHub(Options{PubSub: ps})
 	defer h1.Close()
 	defer h2.Close()
 	s1, s2 := serve(t, h1), serve(t, h2)
@@ -97,7 +95,7 @@ func TestCrossInstanceRoomsUsersAndRevocation(t *testing.T) {
 	}
 
 	// Account suspension disconnects alice wherever she is connected.
-	if err := rdb.Publish(context.Background(), "account:events", `{"action":"ACCOUNT_SUSPENDED","user_id":"alice"}`).Err(); err != nil {
+	if err := ps.Publish(context.Background(), "account:events", []byte(`{"action":"ACCOUNT_SUSPENDED","user_id":"alice"}`)); err != nil {
 		t.Fatal(err)
 	}
 	_ = alice.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -153,5 +151,29 @@ func TestSubprotocolNegotiation(t *testing.T) {
 	defer c.Close()
 	if got := resp.Header.Get("Sec-WebSocket-Protocol"); got != "app-auth" {
 		t.Fatalf("negotiated %q, want app-auth", got)
+	}
+}
+
+// brokenPubSub refuses every subscription.
+type brokenPubSub struct{ pubsub.PubSub }
+
+func (brokenPubSub) Subscribe(context.Context, pubsub.Handler, ...string) (pubsub.Subscription, error) {
+	return nil, errors.New("broker down")
+}
+
+func TestHubWithoutFanOutStillServesLocally(t *testing.T) {
+	h, err := NewHubContext(context.Background(), Options{PubSub: brokenPubSub{pubsub.NewMemory(pubsub.MemoryOptions{})}})
+	if err == nil {
+		t.Fatal("expected the subscription error")
+	}
+	defer h.Close()
+	srv := serve(t, h)
+	c := dial(t, srv, "dave", nil)
+	waitConns(t, h, 1)
+	if err := h.SendToUser(context.Background(), "dave", []byte("local")); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, c); got != "local" {
+		t.Fatalf("got %q", got)
 	}
 }

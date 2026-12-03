@@ -6,23 +6,34 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	gojwt "github.com/golang-jwt/jwt/v5"
-	"github.com/redis/go-redis/v9"
+	"github.com/omarmaarouf18/weft/kit/kv"
+	"github.com/omarmaarouf18/weft/kit/pubsub"
 )
 
 const secret = "0123456789abcdef0123456789abcdef-test"
 
-func newManager(t *testing.T) (*Manager, *miniredis.Miniredis) {
+// downStore is a kv.Store that can be switched off to simulate an outage.
+type downStore struct {
+	kv.Store
+	down bool
+}
+
+func (d *downStore) Get(ctx context.Context, k string) ([]byte, bool, error) {
+	if d.down {
+		return nil, false, errors.New("connection refused")
+	}
+	return d.Store.Get(ctx, k)
+}
+
+func newManager(t *testing.T) (*Manager, *downStore) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	m, err := New(Options{Secret: secret, Redis: rdb, Issuer: "core"})
+	st := &downStore{Store: kv.NewMemory(kv.MemoryOptions{})}
+	m, err := New(Options{Secret: secret, Store: st, Issuer: "core"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m, mr
+	return m, st
 }
 
 func TestIssueVerifyRoundTrip(t *testing.T) {
@@ -107,26 +118,57 @@ func TestRevocation(t *testing.T) {
 	}
 }
 
-func TestFailsClosedWhenRedisIsDown(t *testing.T) {
-	m, mr := newManager(t)
+func TestFailsClosedWhenStoreIsDown(t *testing.T) {
+	m, st := newManager(t)
 	tok, _ := m.Issue(Subject{UserID: "u1"})
-	mr.Close()
+	st.down = true
 	if _, err := m.Verify(context.Background(), tok); err == nil {
 		t.Fatal("verification must fail when the revocation store is unreachable")
 	}
 }
 
 func TestConstructionRules(t *testing.T) {
-	if _, err := New(Options{Secret: secret}); !errors.Is(err, ErrNoRedis) {
-		t.Fatalf("no redis outside dev: %v", err)
+	if _, err := New(Options{Secret: secret}); !errors.Is(err, ErrNoStore) {
+		t.Fatalf("no store outside dev: %v", err)
 	}
 	if _, err := New(Options{Secret: secret, Dev: true}); err != nil {
-		t.Fatalf("dev without redis: %v", err)
+		t.Fatalf("dev without a store: %v", err)
 	}
 	if _, err := New(Options{Secret: secret, Dev: true, AccessTTL: time.Minute}); err == nil {
 		t.Fatal("TTL below minimum must be refused")
 	}
 	if _, err := New(Options{Dev: true}); err == nil {
 		t.Fatal("empty secret must be refused")
+	}
+}
+
+func TestRevocationsAreAnnounced(t *testing.T) {
+	ps := pubsub.NewMemory(pubsub.MemoryOptions{})
+	got := make(chan string, 4)
+	sub, err := ps.Subscribe(context.Background(), func(_ string, msg []byte) { got <- string(msg) }, "account:events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	m, err := New(Options{Secret: secret, Store: kv.NewMemory(kv.MemoryOptions{}), Events: ps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := m.RevokeSession(ctx, "s9"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RevokeAllUserTokens(ctx, "u9"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`{"action":"SESSION_REVOKED","sid":"s9"}`, `{"action":"ACCOUNT_SUSPENDED","user_id":"u9"}`} {
+		select {
+		case msg := <-got:
+			if msg != want {
+				t.Fatalf("event = %s, want %s", msg, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("event %s not published", want)
+		}
 	}
 }

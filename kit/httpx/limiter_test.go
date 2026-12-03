@@ -5,22 +5,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/omarmaarouf18/weft/kit/ratelimit"
-	"github.com/redis/go-redis/v9"
 )
 
 func TestHandlerRateLimiter(t *testing.T) {
-	mr, err := miniredis.Run()
-	if err != nil {
-		t.Fatalf("failed to start miniredis: %v", err)
-	}
-	defer mr.Close()
-
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer rdb.Close()
-
-	rl := ratelimit.NewRateLimiter(rdb, 5, time.Minute, "test:")
+	rl := ratelimit.NewRateLimiter(ratelimit.NewMemoryStore(ratelimit.MemoryStoreOptions{}), 5, time.Minute, "test:")
 	hrl := NewRateLimiter(rl)
 
 	limited, remaining := hrl.CheckAndRecord("test-key")

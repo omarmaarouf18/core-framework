@@ -50,10 +50,17 @@ import (
 	"github.com/omarmaarouf18/weft/kit/service"
 	"github.com/omarmaarouf18/weft/kit/storage"
 	"github.com/omarmaarouf18/weft/kit/ws"
+	gomongo "go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/omarmaarouf18/weft/drivers/mongo"
+	"github.com/omarmaarouf18/weft/drivers/redis"
 )
 
 func main() {
-	service.Main("chat-service", setup, service.RequireMongo(), service.RequireRedis(), service.WithLargeBodies("/chat/tickets/", "/tickets/"))
+	db := mongo.New(mongo.Required())
+	service.Main("chat-service", func(s *service.Service) error { return setup(s, db.Database()) },
+		service.WithLargeBodies("/chat/tickets/", "/tickets/"),
+		service.With(redis.New(redis.Required()), db))
 }
 
 // deps lets tests swap the store and storage.
@@ -62,11 +69,11 @@ type deps struct {
 	files storage.Storage
 }
 
-func setup(s *service.Service) error {
-	if s.Mongo == nil {
+func setup(s *service.Service, db *gomongo.Database) error {
+	if db == nil {
 		return errors.New("chat-service needs MongoDB: set MONGO_URI (and MONGO_DATABASE)")
 	}
-	st, err := NewMongoStore(s.Context(), s.Mongo)
+	st, err := NewMongoStore(s.Context(), db)
 	if err != nil {
 		return err
 	}
@@ -108,7 +115,7 @@ func wire(s *service.Service, d deps) error {
 	if err := env.Err(); err != nil {
 		return err
 	}
-	jwtm, err := jwt.New(jwt.Options{Secret: secret, Redis: s.Redis, Dev: s.Config.Dev, Logger: s.Log})
+	jwtm, err := jwt.New(jwt.Options{Secret: secret, Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev, Logger: s.Log})
 	if err != nil {
 		return err
 	}
@@ -134,18 +141,17 @@ func wire(s *service.Service, d deps) error {
 	}
 
 	identity := &Identity{jwt: jwtm, store: d.store, auth: authSvc, active: newActiveCache(5*time.Second, 10000)}
-	hub := ws.NewHub(ws.Options{Redis: s.Redis, AllowedOrigins: origins, Subprotocols: []string{consoleSubprotocol},
+	hub := ws.NewHub(ws.Options{PubSub: s.PubSub, AllowedOrigins: origins, Subprotocols: []string{consoleSubprotocol},
 		ChannelPrefix: "chat:ws:", Logger: s.Log})
 	s.OnShutdown(func(context.Context) error { hub.Close(); return nil })
 
-	var limits Limits
-	if s.Redis != nil {
-		limits = Limits{
-			Connect:   ratelimit.NewRateLimiter(s.Redis, 30, time.Minute, "chat:ws"),
-			Subscribe: ratelimit.NewRateLimiter(s.Redis, 30, time.Minute, "chat:wssub"),
-			Message:   ratelimit.NewRateLimiter(s.Redis, 60, time.Minute, "chat:wsmsg"),
-			Tickets:   ratelimit.NewRateLimiter(s.Redis, 5, time.Minute, "chat"),
-		}
+	// A nil s.Limits (driver missing outside dev) makes every limiter deny:
+	// fail closed.
+	limits := Limits{
+		Connect:   ratelimit.NewRateLimiter(s.Limits, 30, time.Minute, "chat:ws"),
+		Subscribe: ratelimit.NewRateLimiter(s.Limits, 30, time.Minute, "chat:wssub"),
+		Message:   ratelimit.NewRateLimiter(s.Limits, 60, time.Minute, "chat:wsmsg"),
+		Tickets:   ratelimit.NewRateLimiter(s.Limits, 5, time.Minute, "chat"),
 	}
 	chat := &Chat{store: d.store, identity: identity, access: &Access{store: d.store, identity: identity, users: userSvc},
 		hub: hub, audit: s.Audit, log: s.Log, limits: limits, historyMx: 500}

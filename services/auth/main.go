@@ -37,23 +37,28 @@ import (
 	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/ratelimit"
 	"github.com/omarmaarouf18/weft/kit/service"
+	gomongo "go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/omarmaarouf18/weft/drivers/mongo"
+	"github.com/omarmaarouf18/weft/drivers/redis"
 )
 
 func main() {
-	service.Main("auth", setup, service.RequireMongo(), service.RequireRedis(), service.BehindGateway())
+	db := mongo.New(mongo.Required())
+	service.Main("auth", func(s *service.Service) error {
+		a, err := build(s, db.Database())
+		if err != nil {
+			return err
+		}
+		a.routes(s)
+		return nil
+	}, service.BehindGateway(), service.With(redis.New(redis.Required()), db))
 }
 
-func setup(s *service.Service) error {
-	a, err := build(s)
-	if err != nil {
-		return err
-	}
-	a.routes(s)
-	return nil
-}
-
-// build reads configuration and wires the dependencies.
-func build(s *service.Service) (*Auth, error) {
+// build reads configuration and wires the dependencies. Users live in db
+// (nil: in memory, dev only); codes, refresh tokens and markers in the
+// service's kv.Store; rate limits in its ratelimit.Store.
+func build(s *service.Service, db *gomongo.Database) (*Auth, error) {
 	env := s.Env
 	cfg := Config{
 		AccessTTL:   env.Duration("ACCESS_TTL", 15*time.Minute),
@@ -80,30 +85,29 @@ func build(s *service.Service) (*Auth, error) {
 		return nil, err
 	}
 
-	jwtm, err := jwt.New(jwt.Options{Secret: secret, Redis: s.Redis, AccessTTL: cfg.AccessTTL, Dev: s.Config.Dev, Logger: s.Log})
+	jwtm, err := jwt.New(jwt.Options{Secret: secret, Store: s.KV, Events: s.PubSub, AccessTTL: cfg.AccessTTL, Dev: s.Config.Dev, Logger: s.Log})
 	if err != nil {
 		return nil, err
 	}
 	var users UserStore = NewMemoryUsers()
-	if s.Mongo != nil {
-		mu, err := NewMongoUsers(s.Context(), s.Mongo)
+	if db != nil {
+		mu, err := NewMongoUsers(s.Context(), db)
 		if err != nil {
 			return nil, err
 		}
 		users = mu
 	}
-	var kv KV = NewMemoryKV()
-	if s.Redis != nil {
-		kv = NewRedisKV(s.Redis)
+	if s.KV == nil {
+		return nil, errors.New("auth: no kv.Store (configure the redis driver)")
 	}
 	a := &Auth{
-		cfg: cfg, jwt: jwtm, users: users, kv: kv, senders: senders,
+		cfg: cfg, jwt: jwtm, users: users, kv: storeKV{s.KV}, senders: senders,
 		otpKey: deriveKey(secret, "otp"), log: s.Log, svc: s,
-	}
-	if s.Redis != nil {
-		a.destLimiter = ratelimit.NewRateLimiter(s.Redis, 5, 15*time.Minute, "auth:otp:dest")
-		a.ipLimiter = ratelimit.NewRateLimiter(s.Redis, 30, 15*time.Minute, "auth:otp:ip")
-		a.lockout = ratelimit.NewAuthRateLimiter(s.Redis, "auth:otp:verify")
+		// A nil s.Limits (driver missing outside dev) makes these deny
+		// every request: fail closed.
+		destLimiter: ratelimit.NewRateLimiter(s.Limits, 5, 15*time.Minute, "auth:otp:dest"),
+		ipLimiter:   ratelimit.NewRateLimiter(s.Limits, 30, 15*time.Minute, "auth:otp:ip"),
+		lockout:     ratelimit.NewAuthRateLimiter(s.Limits, "auth:otp:verify"),
 	}
 	return a, nil
 }

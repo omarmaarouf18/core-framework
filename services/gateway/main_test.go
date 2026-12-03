@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/omarmaarouf18/weft/kit/obs"
 	"github.com/omarmaarouf18/weft/kit/service"
 )
@@ -23,9 +22,8 @@ func TestGateway(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer backend.Close()
-	mr := miniredis.RunT(t)
 	env := map[string]string{
-		"APP_ENV": "test", "REDIS_URI": "redis://" + mr.Addr(),
+		"APP_ENV":        "test",
 		"GATEWAY_SECRET": "gw-secret-gw-secret-gw-secret-001", "API_PREFIX": "/api/v1",
 		"ROUTES":       "/orders/=" + backend.URL + ",/orders/admin/=" + backend.URL + "/admin",
 		"CORS_ORIGINS": "https://app.example.com", "RATE_LIMIT_PER_MIN": "8",

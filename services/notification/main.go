@@ -32,10 +32,16 @@ import (
 	"github.com/omarmaarouf18/weft/kit/httpx"
 	"github.com/omarmaarouf18/weft/kit/service"
 	"github.com/omarmaarouf18/weft/kit/ws"
+	gomongo "go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/omarmaarouf18/weft/drivers/mongo"
+	"github.com/omarmaarouf18/weft/drivers/redis"
 )
 
 func main() {
-	service.Main("notification", setup, service.RequireMongo(), service.RequireRedis(), service.BehindGateway())
+	db := mongo.New(mongo.Required())
+	service.Main("notification", func(s *service.Service) error { return setup(s, db.Database()) },
+		service.BehindGateway(), service.With(redis.New(redis.Required()), db))
 }
 
 // Request is what callers send.
@@ -67,8 +73,9 @@ type Notifier struct {
 	svc *service.Service
 }
 
-func setup(s *service.Service) error {
-	n, jwtm, err := build(s)
+// setup wires the service. The inbox lives in db (nil: in memory, dev only).
+func setup(s *service.Service, db *gomongo.Database) error {
+	n, jwtm, err := build(s, db)
 	if err != nil {
 		return err
 	}
@@ -83,25 +90,25 @@ func setup(s *service.Service) error {
 		})
 }
 
-func build(s *service.Service) (*Notifier, *jwt.Manager, error) {
+func build(s *service.Service, db *gomongo.Database) (*Notifier, *jwt.Manager, error) {
 	secret := s.Env.Secret("JWT_SECRET")
 	origins := s.Env.List("WS_ORIGINS")
 	if err := s.Env.Err(); err != nil {
 		return nil, nil, err
 	}
-	jwtm, err := jwt.New(jwt.Options{Secret: secret, Redis: s.Redis, Dev: s.Config.Dev, Logger: s.Log})
+	jwtm, err := jwt.New(jwt.Options{Secret: secret, Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev, Logger: s.Log})
 	if err != nil {
 		return nil, nil, err
 	}
 	var st Store = NewMemoryStore()
-	if s.Mongo != nil {
-		ms, err := NewMongoStore(s.Context(), s.Mongo)
+	if db != nil {
+		ms, err := NewMongoStore(s.Context(), db)
 		if err != nil {
 			return nil, nil, err
 		}
 		st = ms
 	}
-	hub := ws.NewHub(ws.Options{Redis: s.Redis, AllowedOrigins: origins, Logger: s.Log})
+	hub := ws.NewHub(ws.Options{PubSub: s.PubSub, AllowedOrigins: origins, Logger: s.Log})
 	s.OnShutdown(func(context.Context) error { hub.Close(); return nil })
 	return &Notifier{st: st, hub: hub, svc: s}, jwtm, nil
 }

@@ -4,8 +4,8 @@
 - Date: 2026-12-03
 
 ## Context
-saas-core and elmetr-academy shared a skeleton by copying it. Fixes landed in one copy only, and the
-two `jwtutil` packages diverged in claims and revocation rules.
+Services of one system share a skeleton: bootstrap, auth, messaging, observability. Copied between
+services or projects, that skeleton drifts: a fix lands in one copy only, and security rules diverge.
 
 ## Decision
 Three layers. `kit` is a versioned Go library of small building blocks, imported. Gateway, auth and
@@ -15,4 +15,4 @@ then owned by the project, on top of the kit.
 
 ## Consequences
 A fix in the kit reaches every project at the next version bump. The ready services must stay generic:
-project-specific behaviour (KYC, store wording rules) stays in project code.
+project-specific behaviour (identity verification, domain wording rules) stays in project code.

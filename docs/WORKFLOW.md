@@ -33,13 +33,15 @@ committed. There is no environment variable to bypass this, and `--no-verify` is
 
 ## Releases
 
-1. Move the "Unreleased" notes in `CHANGELOG.md` under `## vX.Y.Z`, commit, `make push`.
+1. Move the "Unreleased" notes in `CHANGELOG.md` under `## vX.Y.Z`, run `make kit-version
+   VERSION=vX.Y.Z` (every driver then requires that kit), `make check`, commit, `make push`.
 2. Wait for CI on `dev`.
 3. `make release VERSION=vX.Y.Z`. It checks: on `dev`, clean, equal to `origin/dev`, stamped,
-   changelog section present, `main` fast-forwardable. It tags `vX.Y.Z` and `kit/vX.Y.Z` and pushes.
+   changelog section present, drivers requiring this kit version, `main` fast-forwardable. It tags
+   `vX.Y.Z`, `kit/vX.Y.Z` and `drivers/<name>/vX.Y.Z` and pushes.
 4. GitHub builds the images (`images.yml`) and the release (`release.yml`).
 
-Projects then use `go get github.com/omarmaarouf18/weft/kit@vX.Y.Z` and the images
+Projects then use `go get github.com/omarmaarouf18/weft/kit@vX.Y.Z` (plus the drivers they need) and the images
 `ghcr.io/omarmaarouf18/weft-<service>:X.Y.Z`.
 
 ## Reports

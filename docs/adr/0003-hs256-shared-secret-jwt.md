@@ -4,7 +4,8 @@
 - Date: 2026-12-03
 
 ## Context
-Both projects verify tokens in every service with a shared `JWT_SECRET` and Redis-backed revocation.
+Every service verifies access tokens itself, with a shared `JWT_SECRET` and revocation markers in a
+shared store.
 
 ## Decision
 Keep HS256 with the algorithm pinned, short access tokens (15 min default), and revocation by token,

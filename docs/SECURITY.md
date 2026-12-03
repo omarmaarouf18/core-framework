@@ -21,15 +21,14 @@ internet ──TLS (Caddy or PUBLIC_TLS_*)──▶ gateway ──mTLS──▶ 
 `APP_ENV=local` and `APP_ENV=test` are dev. Anything else, unset and typos included, is production,
 where the kit refuses to start with: plain or server-only TLS between services, missing or weak
 shared secrets (fewer than 32 bytes or placeholder values), a missing gateway secret or internal token
-on a `BehindGateway` service, a missing MongoDB/Redis for services that require them, and log-only OTP
-senders. Every problem is reported at once and no secret value is printed.
+on a `BehindGateway` service, a `Required` driver without its settings, and log-only OTP senders. Every problem is reported at once and no secret value is printed.
 
 ## Fail closed
 
 | Check | When its store is down |
 |---|---|
 | JWT revocation (token, session, user) | request rejected (one 500 ms retry for a blip) |
-| Rate limits and lockouts | request rejected with 429 |
+| Rate limits and lockouts | request rejected with 429 (also when no store is configured) |
 | Readiness | `/readyz` fails, load balancer drains the instance |
 
 ## Tokens (services/auth)
@@ -44,7 +43,8 @@ senders. Every problem is reported at once and no secret value is printed.
   IP (30 / 15 min). The response never reveals whether an address has an account.
 - Logout revokes the session; `/internal/users/{id}/revoke` signs a user out everywhere; role changes
   revoke existing tokens so the new role applies at once.
-- Revocations are published on `account:events`, and WebSocket hubs close the affected connections.
+- Revocation markers live in the shared `kv.Store`; each session or user revocation is published on
+  `account:events` (`pubsub`), and WebSocket hubs on every instance close the affected connections.
 
 **Shared-secret note.** HS256 means every service holding `JWT_SECRET` could mint tokens. That is the
 accepted trade-off for a small trusted fleet; moving to asymmetric signing (auth signs, services

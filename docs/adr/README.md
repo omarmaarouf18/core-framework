@@ -6,5 +6,6 @@
 | [0002](0002-events-on-redis-streams.md) | Asynchronous events on Redis Streams consumer groups, at-least-once with dead letters | accepted |
 | [0003](0003-hs256-shared-secret-jwt.md) | HS256 access tokens with a shared secret, verified in every service | accepted, revisit |
 | [0004](0004-production-is-the-default.md) | Only APP_ENV=local/test relaxes security; everything else is production | accepted |
+| [0005](0005-stack-neutral-core-and-drivers.md) | The core holds capability interfaces with memory implementations; databases, caches and brokers are driver modules | accepted |
 
 New ADRs copy `0000-template.md`.

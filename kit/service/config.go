@@ -9,7 +9,8 @@ import (
 )
 
 // Config is the environment every service shares. Service-specific settings
-// are read in setup through Service.Env.
+// are read in setup through Service.Env; each driver reads its own (see the
+// driver's package documentation).
 //
 //	APP_ENV            local | test | anything else = production
 //	PORT               HTTP port (default 8080)
@@ -17,8 +18,6 @@ import (
 //	ADMIN_PORT         probes and metrics of internet-facing services (default 9100)
 //	HTTP_READ_TIMEOUT  bound on reading one request including its body (default 60s)
 //	TLS_CERT_PATH, TLS_KEY_PATH, TLS_CA_PATH   mTLS files (required outside dev)
-//	MONGO_URI, MONGO_DATABASE                  MongoDB (database defaults to the service name)
-//	REDIS_URI                                  Redis (bus, rate limits, revocation, ws fan-out)
 //	INTERNAL_SERVICE_TOKEN                     shared secret for service-to-service calls
 //	GATEWAY_SECRET                             shared secret the gateway adds to public traffic
 //	LOG_LEVEL                                  debug | info | warn | error
@@ -33,9 +32,6 @@ type Config struct {
 	AdminAddr       string
 	ReadTimeout     time.Duration
 	TLS             tlsx.Files
-	MongoURI        string
-	MongoDatabase   string
-	RedisURI        string
 	InternalToken   string
 	GatewaySecret   string
 	LogLevel        string
@@ -54,9 +50,6 @@ func LoadConfig(name string, env *config.Env) Config {
 		AdminAddr:       ":" + env.String("ADMIN_PORT", "9100"),
 		ReadTimeout:     env.Duration("HTTP_READ_TIMEOUT", 60*time.Second),
 		TLS:             tlsx.Files{Cert: env.String("TLS_CERT_PATH", ""), Key: env.String("TLS_KEY_PATH", ""), CA: env.String("TLS_CA_PATH", "")},
-		MongoURI:        env.String("MONGO_URI", ""),
-		MongoDatabase:   env.String("MONGO_DATABASE", strings.ReplaceAll(name, "-", "_")),
-		RedisURI:        env.String("REDIS_URI", ""),
 		InternalToken:   env.OptionalSecret("INTERNAL_SERVICE_TOKEN"),
 		GatewaySecret:   env.OptionalSecret("GATEWAY_SECRET"),
 		LogLevel:        env.String("LOG_LEVEL", "info"),

@@ -18,11 +18,19 @@ import (
 	"github.com/omarmaarouf18/weft/kit/httpx"
 	"github.com/omarmaarouf18/weft/kit/service"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
+	gomongo "go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/omarmaarouf18/weft/drivers/mongo"
+	"github.com/omarmaarouf18/weft/drivers/redis"
 )
 
 func main() {
-	service.Main("orders", setup, service.RequireMongo(), service.RequireRedis(), service.BehindGateway())
+	// Drivers are the only infrastructure-specific lines: MongoDB holds the
+	// orders, Redis provides the event bus, revocation store, pub/sub and
+	// rate-limit store. Swap them without touching the handlers.
+	db := mongo.New(mongo.Required())
+	service.Main("orders", func(s *service.Service) error { return setup(s, db.Database()) },
+		service.BehindGateway(), service.With(redis.New(redis.Required()), db))
 }
 
 // Order is the stored document.
@@ -44,8 +52,10 @@ type UserDeleted struct {
 	UserID string `json:"user_id"`
 }
 
-func setup(s *service.Service) error {
-	jwtm, err := jwt.New(jwt.Options{Secret: s.Env.Secret("JWT_SECRET"), Redis: s.Redis, Dev: s.Config.Dev})
+// setup wires the routes and the consumer. Orders live in db (nil: in
+// memory, dev only).
+func setup(s *service.Service, db *gomongo.Database) error {
+	jwtm, err := jwt.New(jwt.Options{Secret: s.Env.Secret("JWT_SECRET"), Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev})
 	if err != nil {
 		return err
 	}
@@ -54,8 +64,8 @@ func setup(s *service.Service) error {
 	}
 
 	var st store = newMemStore()
-	if s.Mongo != nil {
-		st = &mongoStore{c: s.Mongo.Collection("orders")}
+	if db != nil {
+		st = &mongoStore{c: db.Collection("orders")}
 	}
 	h := &handlers{s: s, st: st}
 
@@ -133,7 +143,7 @@ type store interface {
 	deleteByUser(ctx context.Context, userID string) error
 }
 
-type mongoStore struct{ c *mongo.Collection }
+type mongoStore struct{ c *gomongo.Collection }
 
 func (m *mongoStore) insert(ctx context.Context, o Order) error {
 	_, err := m.c.InsertOne(ctx, o)
@@ -143,7 +153,7 @@ func (m *mongoStore) insert(ctx context.Context, o Order) error {
 func (m *mongoStore) get(ctx context.Context, id string) (Order, error) {
 	var o Order
 	err := m.c.FindOne(ctx, bson.M{"_id": id}).Decode(&o)
-	if errors.Is(err, mongo.ErrNoDocuments) {
+	if errors.Is(err, gomongo.ErrNoDocuments) {
 		return o, errNotFound
 	}
 	return o, err

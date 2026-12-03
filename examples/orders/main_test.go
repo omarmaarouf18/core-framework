@@ -23,7 +23,7 @@ func TestOrdersEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Shutdown(context.Background())
-	if err := setup(s); err != nil {
+	if err := setup(s, nil); err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(s.Handler())

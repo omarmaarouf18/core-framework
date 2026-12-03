@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/gorilla/websocket"
 	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/omarmaarouf18/weft/kit/obs"
@@ -121,9 +120,8 @@ func newEnv(t *testing.T) *env {
 	userSrv := httptest.NewServer(http.HandlerFunc(f.users))
 	notifySrv := httptest.NewServer(http.HandlerFunc(f.notify))
 	t.Cleanup(func() { authSrv.Close(); userSrv.Close(); notifySrv.Close() })
-	mr := miniredis.RunT(t)
 	vars := map[string]string{
-		"APP_ENV": "test", "JWT_SECRET": testSecret, "INTERNAL_SERVICE_TOKEN": internalTok, "REDIS_URI": "redis://" + mr.Addr(),
+		"APP_ENV": "test", "JWT_SECRET": testSecret, "INTERNAL_SERVICE_TOKEN": internalTok,
 		"AUTH_SERVICE_URL": authSrv.URL, "USER_SERVICE_URL": userSrv.URL, "NOTIFICATION_SERVICE_URL": notifySrv.URL,
 		"ALLOWED_ORIGIN": "https://console.example.com",
 	}

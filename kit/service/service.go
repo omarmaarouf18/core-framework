@@ -10,10 +10,11 @@
 // The kit then provides, from the environment (see Config):
 //   - structured logging, request ids, panic recovery, security headers,
 //     body size limits
-//   - /healthz, /readyz (with Mongo/Redis checks) and /metrics
+//   - /healthz, /readyz (with each driver's checks) and /metrics
 //   - OpenTelemetry trace propagation over HTTP, gRPC and the bus
-//   - MongoDB and Redis connections, the event bus (Redis Streams, or in
-//     memory in dev)
+//   - the drivers given to With (databases, caches, brokers), connected at
+//     start-up and closed at shutdown, and the capabilities they provide:
+//     event bus, key-value store, pub/sub, rate-limit store
 //   - mTLS on every listener and outbound call outside dev
 //   - a gRPC server when gRPC services are registered
 //   - graceful shutdown on SIGINT/SIGTERM
@@ -40,14 +41,13 @@ import (
 	"github.com/omarmaarouf18/weft/kit/config"
 	"github.com/omarmaarouf18/weft/kit/grpcx"
 	"github.com/omarmaarouf18/weft/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/kv"
 	"github.com/omarmaarouf18/weft/kit/logx"
-	"github.com/omarmaarouf18/weft/kit/mongox"
 	"github.com/omarmaarouf18/weft/kit/obs"
-	"github.com/omarmaarouf18/weft/kit/redisx"
+	"github.com/omarmaarouf18/weft/kit/pubsub"
+	"github.com/omarmaarouf18/weft/kit/ratelimit"
 	"github.com/omarmaarouf18/weft/kit/svcclient"
 	"github.com/omarmaarouf18/weft/kit/tlsx"
-	"github.com/redis/go-redis/v9"
-	"go.mongodb.org/mongo-driver/v2/mongo"
 	"google.golang.org/grpc"
 )
 
@@ -61,14 +61,17 @@ type Service struct {
 	Metrics *obs.Registry
 	Audit   *httpx.Auditor
 
-	// Mongo is nil when MONGO_URI is unset (allowed in dev, or when the
-	// service does not use MongoDB).
-	Mongo       *mongo.Database
-	MongoClient *mongo.Client
-	// Redis is nil when REDIS_URI is unset (dev only for services that need it).
-	Redis *redis.Client
-	// Bus is Redis Streams when Redis is configured, otherwise in-memory.
+	// Bus carries durable events. A driver provides it (drivers/redis: Redis
+	// Streams); without one it is the in-process bus, with a warning.
 	Bus bus.Bus
+	// KV, PubSub and Limits come from drivers (With). In dev a missing one
+	// is an in-process stand-in; outside dev it stays nil and its users
+	// fail closed or stay local: jwt refuses to start without KV, rate
+	// limiters deny without Limits, ws delivers on this instance only
+	// without PubSub.
+	KV     kv.Store
+	PubSub pubsub.PubSub
+	Limits ratelimit.Store
 
 	ServerTLS *tls.Config
 	ClientTLS *tls.Config
@@ -88,26 +91,20 @@ type Service struct {
 	serveErr   chan error
 	httpMetric *obs.HTTPMetrics
 	opts       options
+	providers  map[string]string
 }
 
 type options struct {
-	getenv       func(string) string
-	requireMongo bool
-	requireRedis bool
-	registry     *obs.Registry
-	largeBody    []string
-	public       bool
-	behindGW     bool
+	getenv    func(string) string
+	registry  *obs.Registry
+	largeBody []string
+	public    bool
+	behindGW  bool
+	drivers   []Driver
 }
 
 // Option configures New.
 type Option func(*options)
-
-// RequireMongo makes MONGO_URI mandatory outside dev.
-func RequireMongo() Option { return func(o *options) { o.requireMongo = true } }
-
-// RequireRedis makes REDIS_URI mandatory outside dev.
-func RequireRedis() Option { return func(o *options) { o.requireRedis = true } }
 
 // WithGetenv reads configuration from fn instead of the process environment.
 func WithGetenv(fn func(string) string) Option { return func(o *options) { o.getenv = fn } }
@@ -147,12 +144,6 @@ func New(name string, opts ...Option) (*Service, error) {
 	cfg := LoadConfig(name, env)
 	var err error
 	if !cfg.Dev {
-		if o.requireMongo && cfg.MongoURI == "" {
-			env.Check(errors.New("config: MONGO_URI is required outside dev"))
-		}
-		if o.requireRedis && cfg.RedisURI == "" {
-			env.Check(errors.New("config: REDIS_URI is required outside dev"))
-		}
 		if o.behindGW && cfg.GatewaySecret == "" {
 			env.Check(errors.New("config: GATEWAY_SECRET is required outside dev"))
 		}
@@ -171,6 +162,14 @@ func New(name string, opts ...Option) (*Service, error) {
 	}
 	clientTLS, err := tlsx.ClientConfig(cfg.TLS, cfg.Dev)
 	env.Check(err)
+	seen := map[string]bool{}
+	for _, d := range o.drivers {
+		if seen[d.Name()] {
+			env.Check(fmt.Errorf("service: driver %s given twice", d.Name()))
+		}
+		seen[d.Name()] = true
+		d.Configure(env, cfg)
+	}
 	if err := env.Err(); err != nil {
 		return nil, err
 	}
@@ -192,31 +191,35 @@ func New(name string, opts ...Option) (*Service, error) {
 		s.middleware = append(s.middleware, auth.GatewayOnly(cfg.GatewaySecret, "/internal/"))
 	}
 
-	if cfg.MongoURI != "" {
-		client, db, err := mongox.Connect(ctx, cfg.MongoURI, cfg.MongoDatabase)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		s.Mongo, s.MongoClient = db, client
-		s.Health.Add("mongo", mongox.Ping(client))
-		s.OnShutdown(func(ctx context.Context) error { return client.Disconnect(ctx) })
-		logger.Info("mongodb connected", slog.String("database", cfg.MongoDatabase))
-	}
-	if cfg.RedisURI != "" {
-		rdb, err := redisx.Connect(ctx, cfg.RedisURI, o.getenv)
-		if err != nil {
+	for _, d := range o.drivers {
+		if err := d.Open(ctx, s); err != nil {
 			s.shutdownDeps(context.Background())
 			cancel()
-			return nil, err
+			return nil, fmt.Errorf("service: driver %s: %w", d.Name(), err)
 		}
-		s.Redis = rdb
-		s.Health.Add("redis", redisx.Ping(rdb))
-		s.Bus = bus.NewRedis(rdb, bus.RedisOptions{Logger: logger})
-		logger.Info("redis connected; event bus on redis streams")
-	} else {
+	}
+
+	if s.Bus == nil {
 		s.Bus = bus.NewMemory()
-		logger.Warn("REDIS_URI unset: event bus is in-memory (single process, messages lost on restart)")
+		logger.Warn("no driver provides the event bus: using the in-process bus (single instance, messages lost on restart)")
+	}
+	if cfg.Dev {
+		// Dev only: stand in for missing shared state so a service runs and
+		// tests with no infrastructure. Outside dev a missing capability
+		// stays nil and its users fail closed.
+		var missing []string
+		if s.KV == nil {
+			s.KV, missing = kv.NewMemory(kv.MemoryOptions{}), append(missing, "kv")
+		}
+		if s.PubSub == nil {
+			s.PubSub, missing = pubsub.NewMemory(pubsub.MemoryOptions{}), append(missing, "pubsub")
+		}
+		if s.Limits == nil {
+			s.Limits, missing = ratelimit.NewMemoryStore(ratelimit.MemoryStoreOptions{}), append(missing, "ratelimit")
+		}
+		if len(missing) > 0 {
+			logger.Warn("dev: in-process stand-ins for capabilities no driver provides", slog.Any("capabilities", missing))
+		}
 	}
 	return s, nil
 }
@@ -498,12 +501,6 @@ func (s *Service) shutdownDeps(ctx context.Context) []error {
 		}
 	}
 	s.closers = nil
-	if s.Redis != nil {
-		if err := s.Redis.Close(); err != nil {
-			errs = append(errs, err)
-		}
-		s.Redis = nil
-	}
 	return errs
 }
 

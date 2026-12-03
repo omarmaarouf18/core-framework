@@ -5,6 +5,8 @@ go 1.26.0
 toolchain go1.26.11
 
 require (
+	github.com/omarmaarouf18/weft/drivers/mongo v0.0.0
+	github.com/omarmaarouf18/weft/drivers/redis v0.0.0
 	github.com/omarmaarouf18/weft/kit v0.0.0
 	go.mongodb.org/mongo-driver/v2 v2.10.1
 )
@@ -39,3 +41,7 @@ require (
 )
 
 replace github.com/omarmaarouf18/weft/kit => ../../kit
+
+replace github.com/omarmaarouf18/weft/drivers/mongo => ../../drivers/mongo
+
+replace github.com/omarmaarouf18/weft/drivers/redis => ../../drivers/redis

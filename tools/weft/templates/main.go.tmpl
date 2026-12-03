@@ -23,12 +23,19 @@ import (
 	"github.com/omarmaarouf18/weft/kit/httpx"
 	"github.com/omarmaarouf18/weft/kit/service"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
+	gomongo "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/omarmaarouf18/weft/drivers/mongo"
+	"github.com/omarmaarouf18/weft/drivers/redis"
 )
 
 func main() {
-	service.Main("{{.Name}}", setup, service.RequireMongo(), service.RequireRedis(), service.BehindGateway())
+	// The drivers are the only infrastructure-specific lines. Replace them
+	// to run on another stack; setup and the handlers do not change.
+	db := mongo.New(mongo.Required())
+	service.Main("{{.Name}}", func(s *service.Service) error { return setup(s, db.Database()) },
+		service.BehindGateway(), service.With(redis.New(redis.Required()), db))
 }
 
 // Item is the stored document. Rename and extend it.
@@ -39,8 +46,10 @@ type Item struct {
 	CreatedAt time.Time `json:"created_at" bson:"created_at"`
 }
 
-func setup(s *service.Service) error {
-	jwtm, err := jwt.New(jwt.Options{Secret: s.Env.Secret("JWT_SECRET"), Redis: s.Redis, Dev: s.Config.Dev, Logger: s.Log})
+// setup wires routes and consumers. Items live in db (nil: in memory, dev
+// and tests).
+func setup(s *service.Service, db *gomongo.Database) error {
+	jwtm, err := jwt.New(jwt.Options{Secret: s.Env.Secret("JWT_SECRET"), Store: s.KV, Events: s.PubSub, Dev: s.Config.Dev, Logger: s.Log})
 	if err != nil {
 		return err
 	}
@@ -48,9 +57,9 @@ func setup(s *service.Service) error {
 		return err
 	}
 	var st store = &memStore{m: map[string]Item{}}
-	if s.Mongo != nil {
-		c := s.Mongo.Collection("items")
-		if _, err := c.Indexes().CreateOne(s.Context(), mongo.IndexModel{Keys: bson.D{ {Key: "user_id", Value: 1}, {Key: "created_at", Value: -1} }}); err != nil {
+	if db != nil {
+		c := db.Collection("items")
+		if _, err := c.Indexes().CreateOne(s.Context(), gomongo.IndexModel{Keys: bson.D{ {Key: "user_id", Value: 1}, {Key: "created_at", Value: -1} }}); err != nil {
 			return err
 		}
 		st = &mongoStore{c: c}
@@ -129,7 +138,7 @@ type store interface {
 	deleteByUser(ctx context.Context, userID string) error
 }
 
-type mongoStore struct{ c *mongo.Collection }
+type mongoStore struct{ c *gomongo.Collection }
 
 func (m *mongoStore) insert(ctx context.Context, it Item) error {
 	_, err := m.c.InsertOne(ctx, it)
@@ -139,7 +148,7 @@ func (m *mongoStore) insert(ctx context.Context, it Item) error {
 func (m *mongoStore) get(ctx context.Context, id string) (Item, error) {
 	var it Item
 	err := m.c.FindOne(ctx, bson.M{"_id": id}).Decode(&it)
-	if errors.Is(err, mongo.ErrNoDocuments) {
+	if errors.Is(err, gomongo.ErrNoDocuments) {
 		return it, errNotFound
 	}
 	return it, err

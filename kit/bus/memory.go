@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// Memory is an in-process Bus with the same delivery semantics as Redis
-// (per-group fan-out, retries, dead letters). Messages are lost when the
-// process exits, so it is meant for dev and tests only.
+// Memory is an in-process Bus with the delivery semantics every Bus shares
+// (per-group fan-out, retries, dead letters; see bustest). Messages are lost
+// when the process exits, so it serves dev, tests and single instances.
 type Memory struct {
 	mu     sync.Mutex
 	seq    atomic.Int64
@@ -48,19 +48,16 @@ func (b *Memory) topic(name string) *memTopic {
 
 // Publish implements Bus.
 func (b *Memory) Publish(ctx context.Context, topic string, data []byte, opts ...PublishOption) (string, error) {
-	if err := validName("topic", topic); err != nil {
+	if err := ValidateName("topic", topic); err != nil {
 		return "", err
 	}
-	var po publishOptions
-	for _, o := range opts {
-		o(&po)
-	}
+	po := PublishSettings(opts...)
 	m := Message{
 		ID:          strconv.FormatInt(time.Now().UnixMilli(), 10) + "-" + strconv.FormatInt(b.seq.Add(1), 10),
 		Topic:       topic,
-		Key:         po.key,
+		Key:         po.Key,
 		Data:        append([]byte(nil), data...),
-		Headers:     injectHeaders(ctx, po.headers),
+		Headers:     InjectTrace(ctx, po.Headers),
 		PublishedAt: time.Now(),
 	}
 	b.mu.Lock()
@@ -85,16 +82,13 @@ func (b *Memory) Publish(ctx context.Context, topic string, data []byte, opts ..
 
 // Subscribe implements Bus.
 func (b *Memory) Subscribe(ctx context.Context, topic, group string, h Handler, opts ...SubscribeOption) error {
-	if err := validName("topic", topic); err != nil {
+	if err := ValidateName("topic", topic); err != nil {
 		return err
 	}
-	if err := validName("group", group); err != nil {
+	if err := ValidateName("group", group); err != nil {
 		return err
 	}
-	so := defaultSubscribeOptions()
-	for _, o := range opts {
-		o(&so)
-	}
+	so := SubscribeSettings(opts...)
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -105,7 +99,7 @@ func (b *Memory) Subscribe(ctx context.Context, topic, group string, h Handler, 
 	if g == nil {
 		g = &memGroup{ch: make(chan Message, 10000)}
 		t.groups[group] = g
-		if so.fromStart {
+		if so.FromStart {
 			for _, m := range t.log {
 				g.ch <- m
 			}
@@ -115,7 +109,7 @@ func (b *Memory) Subscribe(ctx context.Context, topic, group string, h Handler, 
 	b.cancel = append(b.cancel, cancel)
 	b.mu.Unlock()
 
-	for i := 0; i < so.concurrency; i++ {
+	for i := 0; i < so.Concurrency; i++ {
 		b.wg.Add(1)
 		go func() {
 			defer b.wg.Done()
@@ -132,7 +126,7 @@ func (b *Memory) Subscribe(ctx context.Context, topic, group string, h Handler, 
 	return nil
 }
 
-func (b *Memory) deliver(ctx context.Context, topic, group string, g *memGroup, h Handler, so subscribeOptions, m Message) {
+func (b *Memory) deliver(ctx context.Context, topic, group string, g *memGroup, h Handler, so SubscribeConfig, m Message) {
 	m.Attempt++
 	err := func() (err error) {
 		defer func() {
@@ -140,26 +134,26 @@ func (b *Memory) deliver(ctx context.Context, topic, group string, g *memGroup, 
 				err = fmt.Errorf("bus: handler panic: %v", r)
 			}
 		}()
-		hctx, cancel := context.WithTimeout(extractContext(ctx, m.Headers), so.handlerTO)
+		hctx, cancel := context.WithTimeout(ExtractTrace(ctx, m.Headers), so.HandlerTimeout)
 		defer cancel()
 		return h(hctx, m)
 	}()
 	if err == nil {
 		return
 	}
-	if IsPermanent(err) || m.Attempt >= so.maxDeliveries {
+	if IsPermanent(err) || m.Attempt >= so.MaxDeliveries {
 		b.mu.Lock()
 		b.dlq[topic] = append(b.dlq[topic], DeadLetter{Message: m, Group: group, Reason: err.Error()})
 		b.mu.Unlock()
 		return
 	}
-	// Redeliver after the claim timeout, like Redis does.
+	// Redeliver after the claim timeout, as durable buses do.
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
 		select {
 		case <-ctx.Done():
-		case <-time.After(so.claimIdle):
+		case <-time.After(so.ClaimIdle):
 			select {
 			case g.ch <- m:
 			case <-ctx.Done():
