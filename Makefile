@@ -1,5 +1,5 @@
 # weft — developer and release commands. See docs/WORKFLOW.md.
-.PHONY: setup check ci commit push release test new-service up down tools worktree-new worktree-list worktree-remove
+.PHONY: setup check ci commit push release kit-version test new-service up down tools worktree-new worktree-list worktree-remove
 
 INTEGRATION_BRANCH := dev
 
@@ -31,6 +31,10 @@ push: setup
 # make release VERSION=v0.2.0 — fast-forward main to a green dev and tag it.
 release: setup
 	@bash scripts/release.sh "$(VERSION)"
+
+# Make the driver modules require kit at VERSION before a release.
+kit-version:
+	@bash scripts/kit-version.sh "$(VERSION)"
 
 test:
 	@go test -race ./kit/... ./services/... ./examples/... ./tools/...
