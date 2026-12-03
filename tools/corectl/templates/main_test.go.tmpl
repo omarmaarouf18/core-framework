@@ -1,0 +1,66 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
+	"github.com/omarmaarouf18/core-framework/kit/obs"
+	"github.com/omarmaarouf18/core-framework/kit/service"
+)
+
+const testSecret = "0123456789abcdef0123456789abcdef"
+
+func TestCreateAndRead(t *testing.T) {
+	env := map[string]string{"APP_ENV": "test", "JWT_SECRET": testSecret}
+	s, err := service.New("{{.Name}}", service.WithGetenv(func(k string) string { return env[k] }), service.WithRegistry(obs.NewRegistry()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Shutdown(context.Background())
+	if err := setup(s); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+
+	m, _ := jwt.New(jwt.Options{Secret: testSecret, Dev: true})
+	alice, _ := m.Issue(jwt.Subject{UserID: "alice"})
+	bob, _ := m.Issue(jwt.Subject{UserID: "bob"})
+
+	call := func(method, path, token string, body any) (int, map[string]any) {
+		var b bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&b).Encode(body)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, &b)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	st, it := call("POST", "/{{.Name}}/items", alice, map[string]string{"title": "first"})
+	if st != 201 {
+		t.Fatalf("create: %d %v", st, it)
+	}
+	id := it["id"].(string)
+	if st, _ := call("GET", "/{{.Name}}/items/"+id, alice, nil); st != 200 {
+		t.Fatalf("owner read: %d", st)
+	}
+	if st, _ := call("GET", "/{{.Name}}/items/"+id, bob, nil); st != 404 {
+		t.Fatalf("other user: %d, want 404", st)
+	}
+	if st, _ := call("POST", "/{{.Name}}/items", alice, map[string]string{"title": ""}); st != 400 {
+		t.Fatalf("empty title: %d", st)
+	}
+}

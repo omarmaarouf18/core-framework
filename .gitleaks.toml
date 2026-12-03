@@ -1,0 +1,25 @@
+# .gitleaks.toml — secret-scan rules, read by scripts/gitleaks-scan.sh (local
+# gate and CI). gitleaks is pinned in tools/versions.env.
+
+title = "core-framework gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Placeholders and dev-only values that are never real secrets"
+regexes = [
+  '''CHANGE_ME[A-Za-z0-9_]*''',
+  '''dev-[a-z]+-(secret|token)[a-z0-9-]*''',
+]
+
+[[allowlists]]
+description = """Key-shaped literals in tests (test JWT secrets, fake tokens).
+Only the noisy generic rule is relaxed: specific rules (AWS, GitHub, private
+keys, ...) still fire in test files."""
+targetRules = ["generic-api-key"]
+paths = [
+  '''_test\.go$''',
+  '''(^|/)testdata/''',
+  '''\.tmpl$''',
+]

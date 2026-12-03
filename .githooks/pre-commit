@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# .githooks/pre-commit — every commit needs a passing `make check` stamp for
+# the exact tree being committed. Merge and revert commits by the owner are
+# covered by the pre-push gate and CI. There is no environment escape hatch.
+set -euo pipefail
+git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 && exit 0
+git rev-parse -q --verify REVERT_HEAD >/dev/null 2>&1 && exit 0
+top="$(git rev-parse --show-toplevel)"
+if ! bash "$top/scripts/gate-stamp.sh" covers "$(git write-tree)"; then
+	echo "ERROR: no passing gate stamp for the tree being committed: run make check, then make commit" >&2
+	exit 1
+fi

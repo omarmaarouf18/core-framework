@@ -1,0 +1,485 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/omarmaarouf18/core-framework/kit/auth"
+	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
+	"github.com/omarmaarouf18/core-framework/kit/httpx"
+	"github.com/omarmaarouf18/core-framework/kit/ratelimit"
+	"github.com/omarmaarouf18/core-framework/kit/service"
+)
+
+// Channels a code can be sent through.
+const (
+	ChannelEmail = "email"
+	ChannelPhone = "phone"
+)
+
+// Config holds the auth policy.
+type Config struct {
+	AccessTTL   time.Duration
+	RefreshTTL  time.Duration
+	OTPTTL      time.Duration
+	MaxAttempts int
+	DefaultRole string
+	Channels    []string
+}
+
+// Auth implements the HTTP handlers.
+type Auth struct {
+	cfg         Config
+	jwt         *jwt.Manager
+	users       UserStore
+	kv          KV
+	senders     map[string]Sender
+	otpKey      []byte
+	destLimiter *ratelimit.RateLimiter
+	ipLimiter   *ratelimit.RateLimiter
+	// lockout counts wrong codes per destination across codes: 5 failures
+	// within 24h lock verification for 30s, doubling up to 5 minutes.
+	lockout *ratelimit.AuthRateLimiter
+	log     *slog.Logger
+	svc     *service.Service
+}
+
+var (
+	emailRe = regexp.MustCompile(`^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$`)
+	phoneRe = regexp.MustCompile(`^\+[1-9][0-9]{7,14}$`)
+)
+
+// normalize validates and canonicalizes a destination.
+func normalize(channel, dest string) (string, error) {
+	dest = strings.TrimSpace(dest)
+	switch channel {
+	case ChannelEmail:
+		dest = strings.ToLower(dest)
+		if len(dest) > 254 || !emailRe.MatchString(dest) {
+			return "", errors.New("invalid email address")
+		}
+	case ChannelPhone:
+		dest = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "").Replace(dest)
+		if !phoneRe.MatchString(dest) {
+			return "", errors.New("phone number must be in international format, for example +201001234567")
+		}
+	default:
+		return "", errors.New("unsupported channel")
+	}
+	return dest, nil
+}
+
+func deriveKey(secret, purpose string) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("core-framework/auth/" + purpose))
+	return m.Sum(nil)
+}
+
+func (a *Auth) codeHash(channel, dest, code string) string {
+	m := hmac.New(sha256.New, a.otpKey)
+	m.Write([]byte(channel + "\x00" + dest + "\x00" + code))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func newCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+func otpKey(channel, dest string) string { return "auth:otp:" + channel + ":" + dest }
+
+type otpRequest struct {
+	Channel     string `json:"channel"`
+	Destination string `json:"destination"`
+}
+
+func (a *Auth) channelEnabled(c string) bool {
+	_, ok := a.senders[c]
+	return ok
+}
+
+func badRequest(w http.ResponseWriter, msg string) {
+	httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": msg, "code": "invalid_request"})
+}
+
+func (a *Auth) limited(w http.ResponseWriter, l *ratelimit.RateLimiter, key string) bool {
+	if l == nil {
+		return false
+	}
+	hit, retry := l.CheckAndRecord(key)
+	if hit {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+		httpx.WriteJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests, try again later", "code": "rate_limited"})
+	}
+	return hit
+}
+
+func (a *Auth) requestOTP(w http.ResponseWriter, r *http.Request) {
+	var in otpRequest
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		badRequest(w, "invalid JSON body")
+		return
+	}
+	if !a.channelEnabled(in.Channel) {
+		badRequest(w, "channel must be one of the enabled channels")
+		return
+	}
+	dest, err := normalize(in.Channel, in.Destination)
+	if err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	if a.limited(w, a.ipLimiter, httpx.GetIP(r)) || a.limited(w, a.destLimiter, in.Channel+":"+dest) {
+		a.svc.Audit.Emit(r.Context(), "otp_rate_limited", "", "", in.Channel, httpx.GetIP(r))
+		return
+	}
+	code, err := newCode()
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	rec := otpRecord{Hash: a.codeHash(in.Channel, dest, code)}
+	b, _ := json.Marshal(rec)
+	if err := a.kv.Set(r.Context(), otpKey(in.Channel, dest), string(b), a.cfg.OTPTTL); err != nil {
+		httpx.WriteSafeError(w, r, http.StatusServiceUnavailable, httpx.ErrCodeUnavailable, "service unavailable", err)
+		return
+	}
+	// Send in the background with its own deadline: the response must not
+	// reveal (by timing or by error) whether the destination exists.
+	go func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if err := a.senders[in.Channel].Send(ctx, dest, code, a.cfg.OTPTTL); err != nil {
+			a.log.Error("otp delivery failed", slog.String("channel", in.Channel), slog.String("error", err.Error()))
+		}
+	}(context.WithoutCancel(r.Context()))
+	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{"status": "sent", "expires_in": int(a.cfg.OTPTTL.Seconds())})
+}
+
+type otpRecord struct {
+	Hash     string `json:"h"`
+	Attempts int    `json:"a"`
+}
+
+type verifyRequest struct {
+	Channel     string `json:"channel"`
+	Destination string `json:"destination"`
+	Code        string `json:"code"`
+	Client      string `json:"client"`
+}
+
+// TokenResponse is returned by verify and refresh.
+type TokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int    `json:"expires_in"`
+	User         *User  `json:"user"`
+	NewUser      bool   `json:"new_user,omitempty"`
+}
+
+func (a *Auth) verifyOTP(w http.ResponseWriter, r *http.Request) {
+	var in verifyRequest
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		badRequest(w, "invalid JSON body")
+		return
+	}
+	if !a.channelEnabled(in.Channel) {
+		badRequest(w, "channel must be one of the enabled channels")
+		return
+	}
+	dest, err := normalize(in.Channel, in.Destination)
+	if err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	lockKey := in.Channel + ":" + dest
+	if a.lockout != nil {
+		if locked, retry := a.lockout.IsLocked(lockKey); locked {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+			httpx.WriteJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many wrong codes, try again later", "code": "locked"})
+			return
+		}
+	}
+	invalid := func() {
+		if a.lockout != nil {
+			a.lockout.RecordFailure(lockKey)
+		}
+		a.svc.Audit.Emit(r.Context(), "otp_verify_failed", "", "", in.Channel, httpx.GetIP(r))
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired code", "code": "invalid_code"})
+	}
+	key := otpKey(in.Channel, dest)
+	raw, err := a.kv.Get(r.Context(), key)
+	if errors.Is(err, errNoKey) {
+		invalid()
+		return
+	}
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusServiceUnavailable, httpx.ErrCodeUnavailable, "service unavailable", err)
+		return
+	}
+	var rec otpRecord
+	if json.Unmarshal([]byte(raw), &rec) != nil {
+		_ = a.kv.Del(r.Context(), key)
+		invalid()
+		return
+	}
+	want := a.codeHash(in.Channel, dest, strings.TrimSpace(in.Code))
+	if subtle.ConstantTimeCompare([]byte(want), []byte(rec.Hash)) != 1 {
+		rec.Attempts++
+		if rec.Attempts >= a.cfg.MaxAttempts {
+			_ = a.kv.Del(r.Context(), key) // burn the code
+		} else {
+			b, _ := json.Marshal(rec)
+			_ = a.kv.Keep(r.Context(), key, string(b))
+		}
+		invalid()
+		return
+	}
+	// Single use: whoever deletes it first wins, a replay finds nothing.
+	if deleted, err := a.kv.DelIfExists(r.Context(), key); err != nil || !deleted {
+		invalid()
+		return
+	}
+
+	if a.lockout != nil {
+		a.lockout.Reset(lockKey)
+	}
+	u, created, err := a.users.FindOrCreate(r.Context(), in.Channel, dest, a.cfg.DefaultRole)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	if created {
+		if _, err := a.svc.Publish(r.Context(), "users.created", map[string]string{"user_id": u.ID, "email": u.Email, "phone": u.Phone}); err != nil {
+			a.log.Error("publish users.created failed", slog.String("user_id", u.ID), slog.String("error", err.Error()))
+		}
+	}
+	sid, _ := jwt.NewUUID()
+	resp, err := a.issue(r.Context(), u, sid, strings.TrimSpace(in.Client), []string{"otp", in.Channel})
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	resp.NewUser = created
+	a.svc.Audit.Emit(r.Context(), "login_success", u.ID, "", in.Channel, httpx.GetIP(r))
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// refreshRecord is stored under the hash of the refresh token.
+type refreshRecord struct {
+	UserID   string   `json:"u"`
+	SID      string   `json:"s"`
+	Client   string   `json:"c"`
+	AMR      []string `json:"m"`
+	IssuedAt int64    `json:"i"` // unix milliseconds
+}
+
+func refreshKey(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return "auth:refresh:" + hex.EncodeToString(h[:])
+}
+
+// usedKey marks a refresh token that was already exchanged. Presenting it
+// again means two parties hold the same token (theft or a leaked backup), so
+// the whole session is revoked (OAuth 2.0 Security BCP, refresh token
+// rotation with reuse detection).
+func usedKey(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return "auth:refresh-used:" + hex.EncodeToString(h[:])
+}
+
+func (a *Auth) issue(ctx context.Context, u *User, sid, client string, amr []string) (*TokenResponse, error) {
+	access, err := a.jwt.Issue(jwt.Subject{UserID: u.ID, Role: u.Role, Email: u.Email, SID: sid, Client: client, AMR: amr})
+	if err != nil {
+		return nil, err
+	}
+	refresh, err := jwt.NewSecureToken()
+	if err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(refreshRecord{UserID: u.ID, SID: sid, Client: client, AMR: amr, IssuedAt: time.Now().UnixMilli()})
+	if err := a.kv.Set(ctx, refreshKey(refresh), string(b), a.cfg.RefreshTTL); err != nil {
+		return nil, err
+	}
+	return &TokenResponse{AccessToken: access, RefreshToken: refresh, TokenType: "Bearer", ExpiresIn: int(a.jwt.AccessTTL().Seconds()), User: u}, nil
+}
+
+func (a *Auth) refresh(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.RefreshToken == "" {
+		badRequest(w, "refresh_token is required")
+		return
+	}
+	key := refreshKey(in.RefreshToken)
+	raw, err := a.kv.Get(r.Context(), key)
+	unauthorized := func() {
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid refresh token", "code": httpx.ErrCodeInvalidToken})
+	}
+	if errors.Is(err, errNoKey) {
+		a.detectReuse(r, in.RefreshToken)
+		unauthorized()
+		return
+	}
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusServiceUnavailable, httpx.ErrCodeUnavailable, "service unavailable", err)
+		return
+	}
+	var rec refreshRecord
+	if json.Unmarshal([]byte(raw), &rec) != nil {
+		unauthorized()
+		return
+	}
+	// Rotation: the old token is consumed atomically; a second use fails.
+	if deleted, err := a.kv.DelIfExists(r.Context(), key); err != nil || !deleted {
+		a.detectReuse(r, in.RefreshToken)
+		unauthorized()
+		return
+	}
+	_ = a.kv.Set(r.Context(), usedKey(in.RefreshToken), rec.SID, a.cfg.RefreshTTL)
+	u, err := a.users.Get(r.Context(), rec.UserID)
+	if err != nil {
+		unauthorized()
+		return
+	}
+	// A revoked session or user cannot be refreshed back to life.
+	if err := a.jwt.CheckRevocation(r.Context(), &jwt.Claims{SID: rec.SID}); err != nil {
+		unauthorized()
+		return
+	}
+	if revoked, err := a.revokedAfter(r.Context(), u.ID, rec.IssuedAt); err != nil || revoked {
+		unauthorized()
+		return
+	}
+	resp, err := a.issue(r.Context(), u, rec.SID, rec.Client, rec.AMR)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// detectReuse revokes the session of a refresh token that was already used.
+func (a *Auth) detectReuse(r *http.Request, token string) {
+	sid, err := a.kv.Get(r.Context(), usedKey(token))
+	if err != nil || sid == "" {
+		return
+	}
+	if err := a.jwt.RevokeSession(r.Context(), sid); err != nil {
+		a.log.Error("revoking session after refresh token reuse failed", slog.String("error", err.Error()))
+	}
+	a.svc.Audit.Emit(r.Context(), "refresh_token_reuse", "", "", "session revoked", httpx.GetIP(r))
+}
+
+// revokedAfter reports whether "sign out everywhere" ran for userID at or
+// after issuedAt (unix ms). Tokens issued after the revocation stay valid.
+func (a *Auth) revokedAfter(ctx context.Context, userID string, issuedAt int64) (bool, error) {
+	v, err := a.kv.Get(ctx, "auth:revoked:"+userID)
+	if errors.Is(err, errNoKey) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	at, perr := strconv.ParseInt(v, 10, 64)
+	if perr != nil {
+		return true, nil // unreadable marker: fail closed
+	}
+	return issuedAt <= at, nil
+}
+
+func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
+	c := auth.ClaimsFrom(r.Context())
+	var in struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	if in.RefreshToken != "" {
+		_ = a.kv.Del(r.Context(), refreshKey(in.RefreshToken))
+	}
+	if c.SID != "" {
+		if err := a.jwt.RevokeSession(r.Context(), c.SID); err != nil {
+			httpx.WriteSafeError(w, r, http.StatusServiceUnavailable, httpx.ErrCodeUnavailable, "service unavailable", err)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *Auth) me(w http.ResponseWriter, r *http.Request) {
+	u, err := a.users.Get(r.Context(), auth.ClaimsFrom(r.Context()).UserID)
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, u)
+}
+
+func (a *Auth) internalUser(w http.ResponseWriter, r *http.Request) {
+	u, err := a.users.Get(r.Context(), r.PathValue("id"))
+	if errors.Is(err, errNotFound) {
+		httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, u)
+}
+
+func (a *Auth) internalRevoke(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := a.kv.Set(r.Context(), "auth:revoked:"+id, strconv.FormatInt(time.Now().UnixMilli(), 10), a.cfg.RefreshTTL); err != nil {
+		httpx.WriteSafeError(w, r, http.StatusServiceUnavailable, httpx.ErrCodeUnavailable, "service unavailable", err)
+		return
+	}
+	if err := a.jwt.RevokeAllUserTokens(r.Context(), id); err != nil {
+		httpx.WriteSafeError(w, r, http.StatusServiceUnavailable, httpx.ErrCodeUnavailable, "service unavailable", err)
+		return
+	}
+	a.svc.Audit.Emit(r.Context(), "user_revoked", id, "", "", "")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *Auth) internalRole(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Role string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Role == "" || len(in.Role) > 32 {
+		badRequest(w, "role is required")
+		return
+	}
+	id := r.PathValue("id")
+	if err := a.users.SetRole(r.Context(), id, in.Role); err != nil {
+		if errors.Is(err, errNotFound) {
+			httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	// Existing tokens carry the old role; sign the user out so the new one applies.
+	_ = a.jwt.RevokeAllUserTokens(r.Context(), id)
+	a.svc.Audit.Emit(r.Context(), "role_changed", id, "", in.Role, "")
+	w.WriteHeader(http.StatusNoContent)
+}

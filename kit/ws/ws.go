@@ -1,0 +1,470 @@
+// Package ws is a WebSocket hub: connections join rooms, any instance can
+// broadcast to a room or a user, and Redis Pub/Sub fans messages out across
+// instances. A user whose account is suspended or whose tokens are revoked
+// (jwt "account:events") is disconnected everywhere.
+//
+//	hub := ws.NewHub(ws.Options{Redis: rdb, AllowedOrigins: []string{"https://app.example.com"}})
+//	mux.Handle("GET /ws", auth.RequireUser(jwtm, auth.UserOptions{AllowQueryToken: true})(
+//	    http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+//	        c := auth.ClaimsFrom(r.Context())
+//	        hub.Serve(w, r, ws.Identity{UserID: c.UserID, SID: c.SID}, func(conn *ws.Conn, msg []byte) {
+//	            // handle an inbound message
+//	        })
+//	    })))
+//	hub.Broadcast(ctx, "room:42", payload)
+package ws
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/redis/go-redis/v9"
+)
+
+// Options configures a Hub.
+type Options struct {
+	// Redis enables cross-instance fan-out; nil keeps delivery local (dev,
+	// or a single instance).
+	Redis *redis.Client
+	// AllowedOrigins lists exact origins (scheme://host[:port]) browsers may
+	// connect from. Empty allows requests without an Origin header only
+	// (native mobile and server clients).
+	AllowedOrigins []string
+	// ChannelPrefix for Redis Pub/Sub channels (default "ws:").
+	ChannelPrefix string
+	// AccountEvents is the jwt revocation channel (default
+	// "account:events"; "-" disables).
+	AccountEvents   string
+	MaxMessageBytes int64         // inbound frame limit (default 64 KiB)
+	MaxConnsPerUser int           // open connections per user on this instance (default 10); the oldest is closed beyond it
+	SendBuffer      int           // queued outbound messages per connection before it is dropped (default 64)
+	PongWait        time.Duration // default 60s
+	WriteWait       time.Duration // default 10s
+	Logger          *slog.Logger
+}
+
+// Identity is who a connection belongs to.
+type Identity struct {
+	UserID   string
+	TenantID string
+	SID      string
+}
+
+// Handler receives inbound text/binary messages.
+type Handler func(c *Conn, msg []byte)
+
+// Hub tracks connections and rooms.
+type Hub struct {
+	o        Options
+	instance string
+	upgrader websocket.Upgrader
+
+	mu    sync.RWMutex
+	rooms map[string]map[*Conn]struct{}
+	conns map[*Conn]struct{}
+
+	cancel context.CancelFunc
+	done   chan struct{}
+	once   sync.Once
+}
+
+// Conn is one WebSocket connection.
+type Conn struct {
+	Identity
+	ID   string
+	hub  *Hub
+	ws   *websocket.Conn
+	send chan []byte
+
+	opened time.Time
+
+	mu     sync.Mutex
+	rooms  map[string]struct{}
+	closed bool
+}
+
+// NewHub builds a hub and, when Redis is set, starts the fan-out subscriber.
+func NewHub(o Options) *Hub {
+	if o.ChannelPrefix == "" {
+		o.ChannelPrefix = "ws:"
+	}
+	if o.AccountEvents == "" {
+		o.AccountEvents = "account:events"
+	}
+	if o.MaxMessageBytes <= 0 {
+		o.MaxMessageBytes = 64 << 10
+	}
+	if o.SendBuffer <= 0 {
+		o.SendBuffer = 64
+	}
+	if o.MaxConnsPerUser <= 0 {
+		o.MaxConnsPerUser = 10
+	}
+	if o.PongWait <= 0 {
+		o.PongWait = 60 * time.Second
+	}
+	if o.WriteWait <= 0 {
+		o.WriteWait = 10 * time.Second
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	h := &Hub{
+		o:        o,
+		instance: randomID(),
+		rooms:    map[string]map[*Conn]struct{}{},
+		conns:    map[*Conn]struct{}{},
+		done:     make(chan struct{}),
+	}
+	h.upgrader = websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096, CheckOrigin: h.checkOrigin}
+	if o.Redis != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		h.cancel = cancel
+		channels := []string{o.ChannelPrefix + "*"}
+		ps := o.Redis.PSubscribe(ctx, channels...)
+		if o.AccountEvents != "-" {
+			_ = ps.Subscribe(ctx, o.AccountEvents)
+		}
+		go h.fanIn(ctx, ps)
+	} else {
+		close(h.done)
+	}
+	return h
+}
+
+func (h *Hub) checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	o := strings.ToLower(u.Scheme + "://" + u.Host)
+	for _, a := range h.o.AllowedOrigins {
+		if strings.EqualFold(strings.TrimRight(a, "/"), o) {
+			return true
+		}
+	}
+	return false
+}
+
+// UserRoom is the room every connection of a user joins automatically.
+func UserRoom(userID string) string { return "user:" + userID }
+
+// Serve upgrades the request and runs the connection until it closes. The
+// connection is in UserRoom(id.UserID) from the start.
+func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, id Identity, onMessage Handler) error {
+	if id.UserID == "" {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return errors.New("ws: identity without user id")
+	}
+	wsc, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return err // the upgrader already replied
+	}
+	c := &Conn{Identity: id, ID: randomID(), hub: h, ws: wsc, send: make(chan []byte, h.o.SendBuffer), rooms: map[string]struct{}{}, opened: time.Now()}
+	h.mu.Lock()
+	h.conns[c] = struct{}{}
+	// Bound connections per user: a client stuck in a reconnect loop (or a
+	// hostile one) cannot exhaust the instance. The oldest goes first.
+	var mine []*Conn
+	for other := range h.conns {
+		if other.UserID == id.UserID {
+			mine = append(mine, other)
+		}
+	}
+	h.mu.Unlock()
+	if len(mine) > h.o.MaxConnsPerUser {
+		sort.Slice(mine, func(i, j int) bool { return mine[i].opened.Before(mine[j].opened) })
+		for _, old := range mine[:len(mine)-h.o.MaxConnsPerUser] {
+			old.Close()
+		}
+	}
+	c.Join(UserRoom(id.UserID))
+
+	go c.writePump()
+	c.readPump(onMessage)
+	return nil
+}
+
+// Join adds c to room.
+func (c *Conn) Join(room string) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.rooms[room] = struct{}{}
+	c.mu.Unlock()
+	h := c.hub
+	h.mu.Lock()
+	m := h.rooms[room]
+	if m == nil {
+		m = map[*Conn]struct{}{}
+		h.rooms[room] = m
+	}
+	m[c] = struct{}{}
+	h.mu.Unlock()
+}
+
+// Leave removes c from room.
+func (c *Conn) Leave(room string) {
+	c.mu.Lock()
+	delete(c.rooms, room)
+	c.mu.Unlock()
+	c.hub.removeFromRoom(c, room)
+}
+
+// Send queues msg for this connection. A connection whose buffer is full is
+// too slow to keep up and is closed (false is returned).
+func (c *Conn) Send(msg []byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	select {
+	case c.send <- msg:
+		return true
+	default:
+		c.hub.o.Logger.Warn("ws: slow connection dropped", slog.String("conn", c.ID), slog.String("user_id", c.UserID))
+		c.closeLocked()
+		return false
+	}
+}
+
+// Close ends the connection.
+func (c *Conn) Close() {
+	c.mu.Lock()
+	c.closeLocked()
+	c.mu.Unlock()
+}
+
+func (c *Conn) closeLocked() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	close(c.send)
+	rooms := make([]string, 0, len(c.rooms))
+	for r := range c.rooms {
+		rooms = append(rooms, r)
+	}
+	go func() {
+		for _, r := range rooms {
+			c.hub.removeFromRoom(c, r)
+		}
+		c.hub.mu.Lock()
+		delete(c.hub.conns, c)
+		c.hub.mu.Unlock()
+	}()
+}
+
+func (h *Hub) removeFromRoom(c *Conn, room string) {
+	h.mu.Lock()
+	if m := h.rooms[room]; m != nil {
+		delete(m, c)
+		if len(m) == 0 {
+			delete(h.rooms, room)
+		}
+	}
+	h.mu.Unlock()
+}
+
+func (c *Conn) readPump(onMessage Handler) {
+	defer func() {
+		c.Close()
+		_ = c.ws.Close()
+	}()
+	c.ws.SetReadLimit(c.hub.o.MaxMessageBytes)
+	_ = c.ws.SetReadDeadline(time.Now().Add(c.hub.o.PongWait))
+	c.ws.SetPongHandler(func(string) error {
+		return c.ws.SetReadDeadline(time.Now().Add(c.hub.o.PongWait))
+	})
+	for {
+		_, msg, err := c.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		if onMessage != nil {
+			onMessage(c, msg)
+		}
+	}
+}
+
+func (c *Conn) writePump() {
+	ping := time.NewTicker(c.hub.o.PongWait * 9 / 10)
+	defer func() {
+		ping.Stop()
+		_ = c.ws.Close()
+	}()
+	for {
+		select {
+		case msg, ok := <-c.send:
+			_ = c.ws.SetWriteDeadline(time.Now().Add(c.hub.o.WriteWait))
+			if !ok {
+				_ = c.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+				return
+			}
+			if err := c.ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+				c.Close()
+				return
+			}
+		case <-ping.C:
+			_ = c.ws.SetWriteDeadline(time.Now().Add(c.hub.o.WriteWait))
+			if err := c.ws.WriteMessage(websocket.PingMessage, nil); err != nil {
+				c.Close()
+				return
+			}
+		}
+	}
+}
+
+type envelope struct {
+	Origin string `json:"o"`
+	Room   string `json:"r"`
+	Data   []byte `json:"d"`
+}
+
+// Broadcast delivers msg to every connection in room on every instance.
+func (h *Hub) Broadcast(ctx context.Context, room string, msg []byte) error {
+	h.deliver(room, msg)
+	if h.o.Redis == nil {
+		return nil
+	}
+	b, err := json.Marshal(envelope{Origin: h.instance, Room: room, Data: msg})
+	if err != nil {
+		return err
+	}
+	return h.o.Redis.Publish(ctx, h.o.ChannelPrefix+room, b).Err()
+}
+
+// SendToUser delivers msg to every connection of userID on every instance.
+func (h *Hub) SendToUser(ctx context.Context, userID string, msg []byte) error {
+	return h.Broadcast(ctx, UserRoom(userID), msg)
+}
+
+// DisconnectUser closes every local connection of userID (optionally only
+// those of one session).
+func (h *Hub) DisconnectUser(userID, sid string) {
+	h.mu.RLock()
+	var victims []*Conn
+	for c := range h.conns {
+		if c.UserID == userID && (sid == "" || c.SID == sid) {
+			victims = append(victims, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range victims {
+		c.Close()
+	}
+}
+
+// Count returns the number of local connections.
+func (h *Hub) Count() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.conns)
+}
+
+func (h *Hub) deliver(room string, msg []byte) {
+	h.mu.RLock()
+	targets := make([]*Conn, 0, len(h.rooms[room]))
+	for c := range h.rooms[room] {
+		targets = append(targets, c)
+	}
+	h.mu.RUnlock()
+	for _, c := range targets {
+		c.Send(msg)
+	}
+}
+
+func (h *Hub) fanIn(ctx context.Context, ps *redis.PubSub) {
+	defer close(h.done)
+	defer ps.Close()
+	ch := ps.Channel()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case m, ok := <-ch:
+			if !ok {
+				return
+			}
+			if m.Channel == h.o.AccountEvents {
+				h.onAccountEvent(m.Payload)
+				continue
+			}
+			var e envelope
+			if err := json.Unmarshal([]byte(m.Payload), &e); err != nil || e.Origin == h.instance {
+				continue
+			}
+			h.deliver(e.Room, e.Data)
+		}
+	}
+}
+
+func (h *Hub) onAccountEvent(payload string) {
+	var ev struct {
+		Action string `json:"action"`
+		UserID string `json:"user_id"`
+		SID    string `json:"sid"`
+	}
+	if json.Unmarshal([]byte(payload), &ev) != nil {
+		return
+	}
+	switch {
+	case ev.Action == "ACCOUNT_SUSPENDED" && ev.UserID != "":
+		h.DisconnectUser(ev.UserID, "")
+	case ev.Action == "SESSION_REVOKED" && ev.SID != "":
+		h.mu.RLock()
+		var victims []*Conn
+		for c := range h.conns {
+			if c.SID == ev.SID {
+				victims = append(victims, c)
+			}
+		}
+		h.mu.RUnlock()
+		for _, c := range victims {
+			c.Close()
+		}
+	}
+}
+
+// Close disconnects everyone and stops the fan-out subscriber.
+func (h *Hub) Close() {
+	h.once.Do(func() {
+		if h.cancel != nil {
+			h.cancel()
+		}
+		h.mu.RLock()
+		all := make([]*Conn, 0, len(h.conns))
+		for c := range h.conns {
+			all = append(all, c)
+		}
+		h.mu.RUnlock()
+		for _, c := range all {
+			c.Close()
+		}
+		<-h.done
+	})
+}
+
+func randomID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}

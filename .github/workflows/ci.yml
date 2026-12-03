@@ -1,0 +1,86 @@
+# CI — the full gate on every push to dev/main and every pull request.
+# Same stages and scripts as `make check` (scripts/gate.sh); tool versions
+# come from tools/versions.env. Actions are pinned to full commit SHAs.
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: '**/go.sum'
+
+      - name: Install actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned security tools
+        run: bash scripts/install-tools.sh >> "$GITHUB_ENV"
+
+      # The local gate scans the working tree against dev; CI scans exactly
+      # the pushed range (or the pull request) instead.
+      - name: Run the gate
+        run: bash scripts/gate.sh
+
+      - name: Secret scan of the pushed range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            bash scripts/gitleaks-scan.sh range "$PR_BASE" "$PR_HEAD"
+          else
+            bash scripts/gitleaks-scan.sh range "$PUSH_BEFORE" "$GITHUB_SHA"
+          fi
+
+  # The real stack: build every image and run a sign-in through the gateway.
+  stack:
+    name: Stack smoke test
+    runs-on: ubuntu-latest
+    needs: gate
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start the stack
+        run: |
+          cp deploy/.env.example deploy/.env
+          docker compose -f deploy/docker-compose.yml --env-file deploy/.env up --build -d --wait --wait-timeout 300
+
+      - name: Sign in through the gateway
+        run: bash scripts/smoke.sh http://localhost:8080
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env logs --no-color --tail=200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env down -v

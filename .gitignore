@@ -1,0 +1,10 @@
+# build output
+/bin/
+*.test
+coverage.out
+# secrets never belong in the repo
+*.key
+*.pem
+.env
+.env.*
+!.env.example

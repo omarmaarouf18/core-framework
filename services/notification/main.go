@@ -1,0 +1,202 @@
+// Command notification is the user inbox: notifications are stored, pushed
+// live to the user's open connections, and listed later.
+//
+//	GET  /notifications?limit=20&before=<id>   Bearer   -> {"items":[...],"unread":n}
+//	POST /notifications/{id}/read               Bearer   -> 204
+//	POST /notifications/read-all                Bearer   -> 204
+//	GET  /notifications/ws                      Bearer or ?token=  (WebSocket, live pushes)
+//	POST /internal/notifications                X-Internal-Token  {user_id,title,body,data}
+//
+// Other services can also publish {user_id,title,body,data} on the
+// "notifications.send" topic instead of calling the internal route.
+//
+// Environment (in addition to the kit's):
+//
+//	JWT_SECRET      to verify user tokens (same as auth)
+//	WS_ORIGINS      browser origins allowed to open the WebSocket
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/omarmaarouf18/core-framework/kit/auth"
+	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
+	"github.com/omarmaarouf18/core-framework/kit/bus"
+	"github.com/omarmaarouf18/core-framework/kit/httpx"
+	"github.com/omarmaarouf18/core-framework/kit/service"
+	"github.com/omarmaarouf18/core-framework/kit/ws"
+)
+
+func main() {
+	service.Main("notification", setup, service.RequireMongo(), service.RequireRedis(), service.BehindGateway())
+}
+
+// Request is what callers send.
+type Request struct {
+	UserID string            `json:"user_id"`
+	Title  string            `json:"title"`
+	Body   string            `json:"body"`
+	Data   map[string]string `json:"data,omitempty"`
+}
+
+func (r Request) validate() error {
+	switch {
+	case r.UserID == "":
+		return errors.New("user_id is required")
+	case strings.TrimSpace(r.Title) == "" || utf8.RuneCountInString(r.Title) > 200:
+		return errors.New("title is required (at most 200 characters)")
+	case utf8.RuneCountInString(r.Body) > 2000:
+		return errors.New("body is at most 2000 characters")
+	case len(r.Data) > 20:
+		return errors.New("data has at most 20 keys")
+	}
+	return nil
+}
+
+// Notifier holds the handlers.
+type Notifier struct {
+	st  Store
+	hub *ws.Hub
+	svc *service.Service
+}
+
+func setup(s *service.Service) error {
+	n, jwtm, err := build(s)
+	if err != nil {
+		return err
+	}
+	n.routes(s, jwtm)
+	return bus.SubscribeJSON(s.Context(), s.Bus, "notifications.send", s.Name,
+		func(ctx context.Context, r Request, _ bus.Message) error {
+			if err := r.validate(); err != nil {
+				return bus.Permanent(err)
+			}
+			_, err := n.deliver(ctx, r)
+			return err
+		})
+}
+
+func build(s *service.Service) (*Notifier, *jwt.Manager, error) {
+	secret := s.Env.Secret("JWT_SECRET")
+	origins := s.Env.List("WS_ORIGINS")
+	if err := s.Env.Err(); err != nil {
+		return nil, nil, err
+	}
+	jwtm, err := jwt.New(jwt.Options{Secret: secret, Redis: s.Redis, Dev: s.Config.Dev, Logger: s.Log})
+	if err != nil {
+		return nil, nil, err
+	}
+	var st Store = NewMemoryStore()
+	if s.Mongo != nil {
+		ms, err := NewMongoStore(s.Context(), s.Mongo)
+		if err != nil {
+			return nil, nil, err
+		}
+		st = ms
+	}
+	hub := ws.NewHub(ws.Options{Redis: s.Redis, AllowedOrigins: origins, Logger: s.Log})
+	s.OnShutdown(func(context.Context) error { hub.Close(); return nil })
+	return &Notifier{st: st, hub: hub, svc: s}, jwtm, nil
+}
+
+func (n *Notifier) routes(s *service.Service, jwtm *jwt.Manager) {
+	user := auth.RequireUser(jwtm, auth.UserOptions{})
+	wsUser := auth.RequireUser(jwtm, auth.UserOptions{AllowQueryToken: true})
+	s.Handle("GET /notifications", user(http.HandlerFunc(n.list)))
+	s.Handle("POST /notifications/{id}/read", user(http.HandlerFunc(n.markRead)))
+	s.Handle("POST /notifications/read-all", user(http.HandlerFunc(n.markAll)))
+	s.Handle("GET /notifications/ws", wsUser(http.HandlerFunc(n.socket)))
+	s.Handle("POST /internal/notifications", auth.InternalOnly(s.Config.InternalToken)(http.HandlerFunc(n.internalSend)))
+}
+
+// deliver stores the notification and pushes it to the user's connections.
+func (n *Notifier) deliver(ctx context.Context, r Request) (*Notification, error) {
+	id, err := jwt.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+	item := &Notification{ID: id, UserID: r.UserID, Title: r.Title, Body: r.Body, Data: r.Data, CreatedAt: time.Now().UTC()}
+	if err := n.st.Insert(ctx, item); err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(map[string]any{"type": "notification", "item": item})
+	if err := n.hub.SendToUser(ctx, r.UserID, b); err != nil {
+		// Stored already; the user sees it on the next list.
+		n.svc.Log.Warn("live push failed", "user_id", r.UserID, "error", err)
+	}
+	return item, nil
+}
+
+func (n *Notifier) internalSend(w http.ResponseWriter, r *http.Request) {
+	var in Request
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := in.validate(); err != nil {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	item, err := n.deliver(r.Context(), in)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, item)
+}
+
+func (n *Notifier) list(w http.ResponseWriter, r *http.Request) {
+	uid := auth.ClaimsFrom(r.Context()).UserID
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	items, err := n.st.List(r.Context(), uid, r.URL.Query().Get("before"), limit)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	unread, err := n.st.Unread(r.Context(), uid)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	if items == nil {
+		items = []*Notification{}
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "unread": unread})
+}
+
+func (n *Notifier) markRead(w http.ResponseWriter, r *http.Request) {
+	err := n.st.MarkRead(r.Context(), auth.ClaimsFrom(r.Context()).UserID, r.PathValue("id"))
+	if errors.Is(err, errNotFound) {
+		httpx.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (n *Notifier) markAll(w http.ResponseWriter, r *http.Request) {
+	if err := n.st.MarkAllRead(r.Context(), auth.ClaimsFrom(r.Context()).UserID); err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal error", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (n *Notifier) socket(w http.ResponseWriter, r *http.Request) {
+	c := auth.ClaimsFrom(r.Context())
+	// Inbound messages are ignored: the socket is push-only.
+	_ = n.hub.Serve(w, r, ws.Identity{UserID: c.UserID, TenantID: c.TenantID, SID: c.SID}, nil)
+}
