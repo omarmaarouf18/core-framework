@@ -1,0 +1,74 @@
+# Port report: saas-core chat-service on weft
+
+The first real service rebuilt on weft, to measure two things: whether the framework holds a
+production service without workarounds, and how much cleaner the result is.
+
+Code: [`ports/saas-chat`](../../ports/saas-chat). Original: `saas-core/services/chat-service`.
+
+## Size
+
+| | Original | weft port | Change |
+|---|---|---|---|
+| Production Go lines | 3,572 | 1,826 | **−49 %** |
+| Files | 11 | 8 | |
+| Test lines | 5,819 | 827 | (behaviour-level tests, see below) |
+| Hand-written infrastructure (hub, config loading, TLS, clients, rate-limit wiring, main loop) | ~1,100 lines | 0 (kit) | |
+
+What moved to the kit: the WebSocket hub and its Redis fan-out (`kit/ws`), configuration and
+fail-fast validation (`kit/service`, `kit/config`), mTLS servers and clients (`kit/tlsx`,
+`kit/svcclient`), retries and circuit breakers (`kit/resilience`), JWT verification and
+revocation (`kit/auth/jwt`), internal-token checks (`kit/auth`), security events
+(`httpx.Auditor`), probes, metrics and graceful shutdown.
+
+## Contract kept
+
+- Same routes and aliases, request and response JSON, error bodies and status codes, except the
+  intentional changes below.
+- Same MongoDB collections and fields (`messages` with `timestamp`, `complaint_tickets`,
+  `support_agents` with digest tokens and the legacy plaintext fallback, `admin_audit`), so it runs on
+  the existing database.
+- Same upstream calls: `GET /auth/user?id=`, `GET /auth/reviewer/verify`, `GET /users/jobs/get?id=`,
+  `POST /notifications/send` (same payloads and `params` for the push templates).
+- Same WebSocket protocol (`subscribe` / `unsubscribe` / `message` frames, `subscribed`,
+  `unsubscribed`, `error`, message and `location_update` frames) and the `kyc-console-auth`
+  subprotocol for the browser console.
+- Same rate limits and Redis key prefixes (`chat`, `chat:ws`, `chat:wssub`, `chat:wsmsg`).
+
+## Intentional changes
+
+| Change | Why |
+|---|---|
+| JWT-shaped tokens are only ever user tokens | The original asked auth-service whether every user token was a reviewer token: one extra network call per connection and request. Reviewer and agent tokens are opaque 64-hex strings, so the shape decides. |
+| Inactive users are refused everywhere | The original refused them on the socket and history but let them upload and view attachments (its caller resolution accepted a valid JWT when auth-service said "inactive" or was down). |
+| Auth or user-service outage answers 503 | The original turned some outages into 403 ("invalid token") when a reviewer lookup failed first, and a missing job into 503. Now: outage → 503, missing job → not allowed. |
+| Foreign tickets answer 404 on upload | Missing and foreign tickets look the same (rule 11 of AGENTS.md). |
+| Attachment keys are UUIDs; name and type live in the signed link | The original built storage keys from the uploaded file name and wrote it unescaped into `Content-Disposition` (header injection). The kit storage requires UUID keys; the name is encoded with `mime.FormatMediaType`. |
+| Attachment links are HMAC-signed by the service | The kit storage (from elmetr) has no signed URLs; signing is 60 lines in `attachments.go`, keyed by `ATTACHMENT_SIGNING_SECRET`. |
+| Allowed origins come only from `ALLOWED_ORIGIN` | The original always allowed `http://localhost:3000` and `https://kyc.logiclinkeg.tech` in code, and accepted `*`. Put those origins in the variable. |
+| Revoked users are dropped by event, not by polling | The original checked Redis for every connection on each ping. `kit/ws` closes connections when auth publishes `ACCOUNT_SUSPENDED` / `SESSION_REVOKED`, at once and on every instance. |
+| Internal routes answer 401 without the token | The original answered 403 on some of them. |
+| Frames are sent one per WebSocket message | The original sometimes joined queued messages with `\n` in one frame. Clients that split on newlines still work. |
+
+## Migration notes
+
+- Database name: set `MONGO_DATABASE` (the original read `MONGO_INITDB_DATABASE`, default
+  `chat_db`). Service URLs and other variables keep their names.
+- Attachments uploaded by the original service use its storage format and cannot be opened by the
+  port. Keep the original running for `/chat/attachments/view` links until they expire (24 h), or
+  re-encrypt the files.
+- Redis fan-out channels changed (`chat:ws:*`), so do not run old and new instances side by side;
+  switch all at once.
+
+## Stability evidence
+
+- `go test -race`: socket authentication (users, agents, reviewers, inactive users, outages,
+  origin policy, subprotocol), job chat end to end, history, location fan-out, the whole ticket
+  lifecycle with notifications and audit, attachments (types, access, tampered links, hostile names).
+- Store contract test: the same assertions run on the in-memory store and on MongoDB (CI).
+- The kit change it needed (`ws.Options.Subprotocols`) is additive and tested in `kit/ws`.
+
+## Verdict
+
+The framework carried a real service without a workaround. The one missing capability (WebSocket
+subprotocols) was a small, generic kit option. The service code is now only business rules:
+who may see a channel, how tickets move, what a notification says.
