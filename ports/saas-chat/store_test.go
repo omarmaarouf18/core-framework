@@ -8,21 +8,26 @@ import (
 	"time"
 
 	weftmongo "github.com/omarmaarouf18/weft/drivers/mongo"
+	"github.com/omarmaarouf18/weft/kit/testutil"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // stores returns every Store implementation to run the contract against:
 // the in-memory double always, MongoDB when TEST_MONGO_URI is set (CI).
-func stores(t *testing.T) map[string]func() Store {
-	out := map[string]func() Store{"memory": func() Store { return newMemStore() }}
+// Each factory takes the subtest's t, so a failure is reported (and stops)
+// the subtest that hit it.
+func stores(t *testing.T) map[string]func(t *testing.T) Store {
+	out := map[string]func(t *testing.T) Store{"memory": func(*testing.T) Store { return newMemStore() }}
 	uri := os.Getenv("TEST_MONGO_URI")
 	if uri == "" {
 		t.Log("TEST_MONGO_URI unset: MongoStore not exercised here (CI runs it)")
 		return out
 	}
-	out["mongo"] = func() Store {
+	out["mongo"] = func(t *testing.T) Store {
 		ctx := context.Background()
-		db := "chat_test_" + time.Now().Format("150405.000000")
+		// MongoDB database names cannot contain '.', spaces and a few other
+		// characters; testutil.ID yields [A-Za-z0-9_-] only, unique per run.
+		db := testutil.ID("chat_test")
 		client, database, err := weftmongo.Connect(ctx, uri, db)
 		if err != nil {
 			t.Fatal(err)
@@ -46,7 +51,7 @@ func TestStoreContract(t *testing.T) {
 	for name, mk := range stores(t) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			s := mk()
+			s := mk(t)
 			if m, ok := s.(*memStore); ok {
 				m.addAgent("agent-1", agentTok)
 			}
