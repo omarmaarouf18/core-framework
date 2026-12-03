@@ -4,6 +4,7 @@ toolchain go1.26.11
 
 use (
 	./examples/orders
+	./ports/saas-chat
 	./kit
 	./services
 	./tools/weft

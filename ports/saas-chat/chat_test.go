@@ -1,0 +1,516 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/gorilla/websocket"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/obs"
+	"github.com/omarmaarouf18/weft/kit/service"
+	"github.com/omarmaarouf18/weft/kit/storage"
+)
+
+const (
+	testSecret   = "0123456789abcdef0123456789abcdef"
+	internalTok  = "internal-token-internal-token-001"
+	reviewerTok  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	agentTok     = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	pngSignature = "\x89PNG\r\n\x1a\n"
+)
+
+// fakes stands in for auth-service, user-service and notification-service.
+type fakes struct {
+	mu            sync.Mutex
+	inactive      map[string]bool
+	owners        map[string]bool
+	jobs          map[string]map[string]string
+	authDown      atomic.Bool
+	notifyStatus  atomic.Int32
+	reviewerCalls atomic.Int32
+	notifications []map[string]any
+}
+
+func (f *fakes) auth(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Internal-Token") != internalTok {
+		w.WriteHeader(401)
+		return
+	}
+	if f.authDown.Load() {
+		w.WriteHeader(503)
+		return
+	}
+	switch r.URL.Path {
+	case "/auth/user":
+		id := r.URL.Query().Get("id")
+		f.mu.Lock()
+		inactive, owner := f.inactive[id], f.owners[id]
+		f.mu.Unlock()
+		if inactive {
+			w.WriteHeader(404)
+			return
+		}
+		role := "customer"
+		if owner {
+			role = "owner"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "username": "name-" + id, "role": role})
+	case "/auth/reviewer/verify":
+		f.reviewerCalls.Add(1)
+		if r.Header.Get("X-Reviewer-Token") != reviewerTok {
+			w.WriteHeader(401)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": "rev-1", "name": "Rana"})
+	}
+}
+
+func (f *fakes) users(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Internal-Token") != internalTok {
+		w.WriteHeader(401)
+		return
+	}
+	f.mu.Lock()
+	job, ok := f.jobs[r.URL.Query().Get("id")]
+	f.mu.Unlock()
+	if !ok {
+		w.WriteHeader(404)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(job)
+}
+
+func (f *fakes) notify(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	f.notifications = append(f.notifications, body)
+	f.mu.Unlock()
+	if st := f.notifyStatus.Load(); st != 0 {
+		w.WriteHeader(int(st))
+		return
+	}
+	w.WriteHeader(200)
+}
+
+type env struct {
+	t     *testing.T
+	srv   *httptest.Server
+	store *memStore
+	f     *fakes
+	jwt   *jwt.Manager
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	f := &fakes{inactive: map[string]bool{}, owners: map[string]bool{}, jobs: map[string]map[string]string{}}
+	authSrv := httptest.NewServer(http.HandlerFunc(f.auth))
+	userSrv := httptest.NewServer(http.HandlerFunc(f.users))
+	notifySrv := httptest.NewServer(http.HandlerFunc(f.notify))
+	t.Cleanup(func() { authSrv.Close(); userSrv.Close(); notifySrv.Close() })
+	mr := miniredis.RunT(t)
+	vars := map[string]string{
+		"APP_ENV": "test", "JWT_SECRET": testSecret, "INTERNAL_SERVICE_TOKEN": internalTok, "REDIS_URI": "redis://" + mr.Addr(),
+		"AUTH_SERVICE_URL": authSrv.URL, "USER_SERVICE_URL": userSrv.URL, "NOTIFICATION_SERVICE_URL": notifySrv.URL,
+		"ALLOWED_ORIGIN": "https://console.example.com",
+	}
+	s, err := service.New("chat-service", service.WithGetenv(func(k string) string { return vars[k] }), service.WithRegistry(obs.NewRegistry()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	files, err := storage.NewLocalStorage(t.TempDir(), "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newMemStore()
+	st.addAgent("agent-1", agentTok)
+	if err := wire(s, deps{store: st, files: files}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+	m, _ := jwt.New(jwt.Options{Secret: testSecret, Dev: true})
+	return &env{t: t, srv: srv, store: st, f: f, jwt: m}
+}
+
+func (e *env) token(userID string) string {
+	tok, err := e.jwt.Issue(jwt.Subject{UserID: userID, Email: userID + "@example.com"})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return tok
+}
+
+func (e *env) do(method, path string, body any, hdr ...string) (int, map[string]any, http.Header) {
+	e.t.Helper()
+	var b io.Reader
+	if body != nil {
+		buf, _ := json.Marshal(body)
+		b = bytes.NewReader(buf)
+	}
+	req, _ := http.NewRequest(method, e.srv.URL+path, b)
+	for i := 0; i+1 < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	if out == nil {
+		out = map[string]any{"_raw": string(raw)}
+	}
+	return resp.StatusCode, out, resp.Header
+}
+
+func (e *env) dial(hdr http.Header, sub ...string) (*websocket.Conn, *http.Response, error) {
+	d := websocket.Dialer{Subprotocols: sub}
+	return d.Dial("ws"+strings.TrimPrefix(e.srv.URL, "http")+"/chat/ws", hdr)
+}
+
+func bearer(tok string) http.Header { return http.Header{"Authorization": {"Bearer " + tok}} }
+
+func readFrame(t *testing.T, c *websocket.Conn) map[string]any {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, raw, err := c.ReadMessage()
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("frame %q: %v", raw, err)
+	}
+	return m
+}
+
+func sendFrame(t *testing.T, c *websocket.Conn, v any) {
+	t.Helper()
+	if err := c.WriteJSON(v); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJobChatEndToEnd(t *testing.T) {
+	e := newEnv(t)
+	e.f.jobs["j1"] = map[string]string{"owner_id": "owner", "user_id": "cust", "employee_id": "courier", "status": "in_progress"}
+
+	cust, _, err := e.dial(bearer(e.token("cust")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cust.Close()
+	courier, _, err := e.dial(bearer(e.token("courier")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer courier.Close()
+	stranger, _, err := e.dial(bearer(e.token("stranger")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stranger.Close()
+
+	for _, c := range []*websocket.Conn{cust, courier} {
+		sendFrame(t, c, map[string]string{"action": "subscribe", "channel": "job:j1"})
+		if f := readFrame(t, c); f["type"] != "subscribed" {
+			t.Fatalf("subscribe: %v", f)
+		}
+	}
+	sendFrame(t, stranger, map[string]string{"action": "subscribe", "channel": "job:j1"})
+	if f := readFrame(t, stranger); f["type"] != "error" || f["error"] != "not authorized for this channel" {
+		t.Fatalf("stranger subscribe: %v", f)
+	}
+	sendFrame(t, stranger, map[string]string{"action": "message", "channel": "job:j1", "content": "spam"})
+	if f := readFrame(t, stranger); f["type"] != "error" {
+		t.Fatalf("stranger message: %v", f)
+	}
+
+	sendFrame(t, cust, map[string]string{"action": "message", "channel": "job:j1", "content": "where are you?"})
+	for _, c := range []*websocket.Conn{cust, courier} {
+		f := readFrame(t, c)
+		if f["content"] != "where are you?" || f["sender_id"] != "cust" || f["sender_username"] != "name-cust" || f["id"] == nil {
+			t.Fatalf("delivered: %v", f)
+		}
+	}
+
+	// History: members only, oldest first, never the stranger's spam.
+	st, _, _ := e.do("GET", "/chat/history?channel=job:j1", nil, "Authorization", "Bearer "+e.token("stranger"))
+	if st != 403 {
+		t.Fatalf("stranger history: %d", st)
+	}
+	req, _ := http.NewRequest("GET", e.srv.URL+"/chat/history?channel=job:j1", nil)
+	req.Header.Set("Authorization", "Bearer "+e.token("courier"))
+	resp, _ := http.DefaultClient.Do(req)
+	var hist []Message
+	_ = json.NewDecoder(resp.Body).Decode(&hist)
+	resp.Body.Close()
+	if len(hist) != 1 || hist[0].Content != "where are you?" {
+		t.Fatalf("history: %+v", hist)
+	}
+
+	// Courier location fan-out (internal callers only).
+	if st, _, _ := e.do("POST", "/chat/internal/broadcast-location", map[string]any{"channel": "job:j1", "latitude": 30.0, "longitude": 31.2, "employee_id": "courier"}); st != 401 {
+		t.Fatalf("location without internal token: %d", st)
+	}
+	if st, _, _ := e.do("POST", "/chat/internal/broadcast-location", map[string]any{"channel": "user:x", "latitude": 1, "longitude": 1, "employee_id": "c"}, "X-Internal-Token", internalTok); st != 400 {
+		t.Fatalf("bad channel: %d", st)
+	}
+	if st, _, _ := e.do("POST", "/chat/internal/broadcast-location", map[string]any{"channel": "job:j1", "latitude": 91, "longitude": 1, "employee_id": "c"}, "X-Internal-Token", internalTok); st != 400 {
+		t.Fatalf("bad latitude: %d", st)
+	}
+	if st, _, _ := e.do("POST", "/chat/internal/broadcast-location", map[string]any{"channel": "job:j1", "latitude": 30.0, "longitude": 31.2, "employee_id": "courier"}, "X-Internal-Token", internalTok); st != 200 {
+		t.Fatalf("location: %d", st)
+	}
+	if f := readFrame(t, cust); f["type"] != "location_update" || f["latitude"] != 30.0 {
+		t.Fatalf("location frame: %v", f)
+	}
+}
+
+func TestSocketAuthentication(t *testing.T) {
+	e := newEnv(t)
+	if _, resp, err := e.dial(nil); err == nil || resp.StatusCode != 401 {
+		t.Fatalf("no token: %v", resp)
+	}
+	if _, resp, err := e.dial(bearer("not.a.jwt")); err == nil || resp.StatusCode != 403 {
+		t.Fatalf("bad jwt: %v", resp)
+	}
+	e.f.inactive["ghost"] = true
+	if _, resp, err := e.dial(bearer(e.token("ghost"))); err == nil || resp.StatusCode != 403 {
+		t.Fatalf("inactive user: %v", resp)
+	}
+	e.f.authDown.Store(true)
+	if _, resp, err := e.dial(bearer(e.token("someone"))); err == nil || resp.StatusCode != 503 {
+		t.Fatalf("auth-service down: %v", resp)
+	}
+	e.f.authDown.Store(false)
+
+	// Users never trigger a reviewer lookup.
+	before := e.f.reviewerCalls.Load()
+	c, _, err := e.dial(bearer(e.token("alice")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if e.f.reviewerCalls.Load() != before {
+		t.Fatal("a user token caused a reviewer lookup")
+	}
+
+	// Browser console: reviewer token in the subprotocol, from an allowed origin.
+	hdr := http.Header{"Origin": {"https://console.example.com"}}
+	rc, resp, err := e.dial(hdr, consoleSubprotocol, reviewerTok)
+	if err != nil {
+		t.Fatalf("console subprotocol: %v", err)
+	}
+	if resp.Header.Get("Sec-WebSocket-Protocol") != consoleSubprotocol {
+		t.Fatalf("negotiated %q", resp.Header.Get("Sec-WebSocket-Protocol"))
+	}
+	rc.Close()
+	if _, _, err := e.dial(http.Header{"Origin": {"https://evil.example"}}, consoleSubprotocol, reviewerTok); err == nil {
+		t.Fatal("foreign origin must be refused")
+	}
+
+	// Support agents authenticate with their opaque token.
+	ac, _, err := e.dial(http.Header{"X-Agent-Token": {agentTok}})
+	if err != nil {
+		t.Fatalf("agent: %v", err)
+	}
+	ac.Close()
+}
+
+func TestTicketLifecycle(t *testing.T) {
+	e := newEnv(t)
+	cust := e.token("cust")
+	if st, _, _ := e.do("POST", "/chat/tickets", map[string]string{"context_id": "bad id!"}, "Authorization", "Bearer "+cust); st != 400 {
+		t.Fatalf("bad context: %d", st)
+	}
+	st, tk, _ := e.do("POST", "/chat/tickets", map[string]string{"context_id": "job:j1"}, "Authorization", "Bearer "+cust)
+	if st != 201 || tk["status"] != "pending" || tk["customer_id"] != "cust" {
+		t.Fatalf("create: %d %v", st, tk)
+	}
+	id := tk["ticket_id"].(string)
+	if st, _, _ := e.do("POST", "/chat/tickets", map[string]string{}, "Authorization", "Bearer "+reviewerTok); st != 403 {
+		t.Fatalf("ticket creation with a non-user token: %d", st)
+	}
+
+	for _, path := range []string{"/chat/tickets/mine", "/tickets/mine"} {
+		st, mine, _ := e.do("GET", path, nil, "Authorization", "Bearer "+cust)
+		if st != 200 || mine["total"].(float64) != 1 {
+			t.Fatalf("%s: %d %v", path, st, mine)
+		}
+	}
+
+	admin := []string{"X-Internal-Token", internalTok, "X-Reviewer-Token", reviewerTok}
+	if st, _, _ := e.do("GET", "/chat/admin/tickets", nil, "X-Reviewer-Token", reviewerTok); st != 401 {
+		t.Fatalf("admin without internal token: %d", st)
+	}
+	if st, _, _ := e.do("GET", "/chat/admin/tickets", nil, "X-Internal-Token", internalTok, "X-Reviewer-Token", "wrong"); st != 401 {
+		t.Fatalf("admin with a bad reviewer token: %d", st)
+	}
+	if st, list, _ := e.do("GET", "/admin/tickets?status=pending", nil, admin...); st != 200 || list["total"].(float64) != 1 {
+		t.Fatalf("admin list: %d %v", st, list)
+	}
+
+	// The customer watches the ticket channel while staff act on it.
+	ws, _, err := e.dial(bearer(cust))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	sendFrame(t, ws, map[string]string{"action": "subscribe", "channel": "ticket:" + id})
+	readFrame(t, ws)
+
+	st, acc, _ := e.do("POST", "/chat/admin/tickets/accept", map[string]string{"ticket_id": id}, admin...)
+	if st != 200 || acc["customer_notified"] != true || acc["ticket"].(map[string]any)["assigned_reviewer"] != "rev-1" {
+		t.Fatalf("accept: %d %v", st, acc)
+	}
+	if f := readFrame(t, ws); f["type"] != "system" || f["sender_username"] != "Support Team" {
+		t.Fatalf("accept message: %v", f)
+	}
+	if st, _, _ := e.do("POST", "/chat/admin/tickets/accept", map[string]string{"ticket_id": id}, admin...); st != 409 {
+		t.Fatalf("second accept: %d", st)
+	}
+	if st, _, _ := e.do("POST", "/chat/admin/tickets/accept", map[string]string{"ticket_id": "tkt-nope"}, admin...); st != 404 {
+		t.Fatalf("accept missing: %d", st)
+	}
+
+	// The assigned reviewer now writes in the channel as "Support Team".
+	rc, _, err := e.dial(http.Header{"X-Reviewer-Token": {reviewerTok}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	sendFrame(t, rc, map[string]string{"action": "message", "channel": "ticket:" + id, "content": "hello, how can I help?"})
+	if f := readFrame(t, ws); f["sender_username"] != "Support Team" || f["sender_id"] != "rev-1" {
+		t.Fatalf("staff message: %v", f)
+	}
+
+	if st, _, _ := e.do("POST", "/chat/admin/tickets/resolve", map[string]string{"ticket_id": id, "resolution_note": " "}, admin...); st != 400 {
+		t.Fatalf("empty note: %d", st)
+	}
+	e.f.notifyStatus.Store(503)
+	st, res, _ := e.do("POST", "/chat/admin/tickets/resolve", map[string]string{"ticket_id": id, "resolution_note": "refunded"}, admin...)
+	if st != 200 || res["customer_notified"] != false || res["notify_error"] != "notification-service returned status 503" {
+		t.Fatalf("resolve with notification outage: %d %v", st, res)
+	}
+	if f := readFrame(t, ws); f["type"] != "ticket_resolution" || f["content"] != "Ticket resolved: refunded" {
+		t.Fatalf("resolution message: %v", f)
+	}
+	if st, _, _ := e.do("POST", "/chat/admin/tickets/resolve", map[string]string{"ticket_id": id, "resolution_note": "again"}, admin...); st != 409 {
+		t.Fatalf("second resolve: %d", st)
+	}
+
+	e.f.mu.Lock()
+	first := e.f.notifications[0]
+	e.f.mu.Unlock()
+	if first["type"] != "ticket_assigned" || first["user_id"] != "cust" || first["params"].(map[string]any)["agent_name"] != "Rana" {
+		t.Fatalf("accept notification: %v", first)
+	}
+
+	st, audit, _ := e.do("GET", "/chat/internal/admin-audit?actor_id=rev-1", nil, "X-Internal-Token", internalTok)
+	if st != 200 || audit["total"].(float64) != 2 {
+		t.Fatalf("audit: %d %v", st, audit)
+	}
+	if st, _, _ := e.do("GET", "/chat/internal/admin-audit?from=yesterday", nil, "X-Internal-Token", internalTok); st != 400 {
+		t.Fatalf("bad audit filter: %d", st)
+	}
+	if st, stats, _ := e.do("GET", "/chat/internal/overview-stats", nil, "X-Internal-Token", internalTok); st != 200 || stats["open_tickets"].(float64) != 0 {
+		t.Fatalf("stats: %d %v", st, stats)
+	}
+}
+
+func upload(e *env, path, token, filename string, content []byte) (int, map[string]any) {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", filename)
+	_, _ = fw.Write(content)
+	_ = mw.Close()
+	req, _ := http.NewRequest("POST", e.srv.URL+path, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestAttachments(t *testing.T) {
+	e := newEnv(t)
+	cust := e.token("cust")
+	_, tk, _ := e.do("POST", "/chat/tickets", map[string]string{}, "Authorization", "Bearer "+cust)
+	id := tk["ticket_id"].(string)
+	png := append([]byte(pngSignature), bytes.Repeat([]byte{0}, 64)...)
+
+	if st, _ := upload(e, "/chat/tickets/"+id+"/attachment", e.token("stranger"), "x.png", png); st != 404 {
+		t.Fatalf("stranger upload: %d (want 404, the ticket is not theirs)", st)
+	}
+	if st, _ := upload(e, "/chat/tickets/"+id+"/attachment", cust, "x.exe", []byte("MZ\x90\x00 not an image")); st != 400 {
+		t.Fatalf("unsupported type: %d", st)
+	}
+	st, msg := upload(e, "/tickets/"+id+"/attachment", cust, `../evil"; name=x.png`, png)
+	if st != 200 || msg["type"] != "attachment" || msg["attachment_type"] != "image/png" {
+		t.Fatalf("upload: %d %v", st, msg)
+	}
+	if strings.Contains(msg["attachment_name"].(string), "/") {
+		t.Fatalf("name keeps path: %v", msg["attachment_name"])
+	}
+	link := msg["attachment_url"].(string)
+	u, _ := url.Parse(link)
+	if u.Path != "/api/v1/chat/attachments/view" {
+		t.Fatalf("link path: %s", u.Path)
+	}
+	view := "/chat/attachments/view?" + u.RawQuery
+
+	// The bare link works for the user it was issued to.
+	req, _ := http.NewRequest("GET", e.srv.URL+view, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Equal(body, png) || resp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("view: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	// The hostile file name round-trips as one quoted parameter, nothing injected.
+	disp, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
+	if err != nil || disp != "inline" || len(params) != 1 || params["filename"] != msg["attachment_name"] {
+		t.Fatalf("Content-Disposition %q: %v %v", resp.Header.Get("Content-Disposition"), params, err)
+	}
+	// A stranger presenting their own credentials with the link is refused.
+	if st, _, _ := e.do("GET", view, nil, "Authorization", "Bearer "+e.token("stranger")); st != 403 {
+		t.Fatalf("stranger view: %d", st)
+	}
+	// A tampered link is refused.
+	if st, _, _ := e.do("GET", view+"x", nil); st != 403 {
+		t.Fatalf("tampered link: %d", st)
+	}
+}
+
+func TestReviewerTokenIsNotAUserToken(t *testing.T) {
+	e := newEnv(t)
+	if st, _, _ := e.do("GET", "/chat/tickets/mine", nil, "Authorization", "Bearer "+agentTok); st != 403 {
+		t.Fatalf("agent token on a customer route: %d", st)
+	}
+}

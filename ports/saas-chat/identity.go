@@ -1,0 +1,233 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/svcclient"
+)
+
+// Caller kinds.
+const (
+	KindUser     = "user"
+	KindAgent    = "agent"
+	KindReviewer = "reviewer"
+)
+
+// Caller is an authenticated principal.
+type Caller struct {
+	ID   string
+	Name string
+	Kind string
+	Role string // users only, from the token
+}
+
+var (
+	// errUnauthenticated: the credential is missing, invalid, expired,
+	// revoked, or belongs to an inactive user.
+	errUnauthenticated = errors.New("unauthenticated")
+	// errUnavailable: a dependency needed to decide (auth-service, the
+	// revocation store) could not answer. Callers fail closed with 503.
+	errUnavailable = errors.New("authentication temporarily unavailable")
+)
+
+// Identity resolves the three credential kinds the service accepts:
+//
+//   - user access tokens (JWT): verified locally (signature, expiry,
+//     revocation), then the user must still be active in auth-service;
+//   - support agent tokens: opaque, matched by digest in support_agents;
+//   - reviewer tokens: opaque, verified by auth-service.
+//
+// A JWT-shaped token is only ever treated as a user token, so ordinary users
+// never cost a reviewer lookup.
+type Identity struct {
+	jwt    *jwt.Manager
+	store  Store
+	auth   *svcclient.Client
+	active *activeCache
+}
+
+func looksLikeJWT(token string) bool { return strings.Count(token, ".") == 2 }
+
+// Resolve authenticates token.
+func (id *Identity) Resolve(ctx context.Context, token string) (Caller, error) {
+	if token == "" {
+		return Caller{}, errUnauthenticated
+	}
+	if looksLikeJWT(token) {
+		return id.user(ctx, token)
+	}
+	if a, err := id.store.AgentByToken(ctx, token); err == nil {
+		// Agents are operator identities without a profile.
+		return Caller{ID: a.ID, Name: "Agent " + a.ID, Kind: KindAgent}, nil
+	} else if !errors.Is(err, errNotFound) {
+		return Caller{}, errUnavailable
+	}
+	return id.reviewer(ctx, token)
+}
+
+// Reviewer authenticates a reviewer token only (admin ticket routes).
+func (id *Identity) Reviewer(ctx context.Context, token string) (Caller, error) {
+	if token == "" || looksLikeJWT(token) {
+		return Caller{}, errUnauthenticated
+	}
+	return id.reviewer(ctx, token)
+}
+
+func (id *Identity) user(ctx context.Context, token string) (Caller, error) {
+	c, err := id.jwt.Verify(ctx, token)
+	switch {
+	case err == nil:
+	case errors.Is(err, jwt.ErrInvalidToken), errors.Is(err, jwt.ErrExpiredToken),
+		errors.Is(err, jwt.ErrTokenRevoked), errors.Is(err, jwt.ErrSessionRevoked):
+		return Caller{}, errUnauthenticated
+	default:
+		return Caller{}, errUnavailable // revocation store unreachable
+	}
+	name, err := id.activeUser(ctx, c.UserID)
+	if err != nil {
+		return Caller{}, err
+	}
+	if name == "" {
+		name = c.Email
+	}
+	if name == "" {
+		name = c.UserID
+	}
+	return Caller{ID: c.UserID, Name: name, Kind: KindUser, Role: c.Role}, nil
+}
+
+type authUser struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Role     string `json:"role"`
+}
+
+// lookupUser asks auth-service for a user. A 404 or an empty record means
+// the user does not exist or is not active.
+func (id *Identity) lookupUser(ctx context.Context, userID string) (*authUser, error) {
+	var u authUser
+	err := id.auth.Get(ctx, "/auth/user?id="+url.QueryEscape(userID), &u)
+	switch st := svcclient.StatusOf(err); {
+	case err == nil && u.ID != "":
+		return &u, nil
+	case err == nil, st == http.StatusNotFound, st == http.StatusForbidden:
+		return nil, errUnauthenticated
+	default:
+		return nil, errUnavailable
+	}
+}
+
+// activeUser returns the username of an active user, using a short cache so
+// reconnect storms do not hammer auth-service.
+func (id *Identity) activeUser(ctx context.Context, userID string) (string, error) {
+	if name, ok := id.active.get(userID); ok {
+		return name, nil
+	}
+	u, err := id.lookupUser(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	id.active.put(userID, u.Username)
+	return u.Username, nil
+}
+
+func (id *Identity) reviewer(ctx context.Context, token string) (Caller, error) {
+	req, err := id.auth.NewRequest(ctx, http.MethodGet, "/auth/reviewer/verify", nil)
+	if err != nil {
+		return Caller{}, errUnavailable
+	}
+	req.Header.Set("X-Reviewer-Token", token)
+	resp, err := id.auth.Send(req)
+	if err != nil {
+		return Caller{}, errUnavailable
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
+		return Caller{}, errUnauthenticated
+	case resp.StatusCode != http.StatusOK:
+		return Caller{}, errUnavailable
+	}
+	var r struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(resp.Body, &r); err != nil || r.ID == "" {
+		return Caller{}, errUnavailable
+	}
+	if r.Name == "" {
+		r.Name = "Reviewer " + r.ID
+	}
+	return Caller{ID: r.ID, Name: r.Name, Kind: KindReviewer}, nil
+}
+
+// activeCache remembers active users for ttl, bounded to max entries.
+type activeCache struct {
+	mu  sync.Mutex
+	ttl time.Duration
+	max int
+	m   map[string]activeEntry
+}
+
+type activeEntry struct {
+	name string
+	exp  time.Time
+}
+
+func newActiveCache(ttl time.Duration, max int) *activeCache {
+	return &activeCache{ttl: ttl, max: max, m: map[string]activeEntry{}}
+}
+
+func (c *activeCache) get(id string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.m[id]
+	if !ok || time.Now().After(e.exp) {
+		delete(c.m, id)
+		return "", false
+	}
+	return e.name, true
+}
+
+func (c *activeCache) put(id, name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.m) >= c.max {
+		now := time.Now()
+		for k, e := range c.m {
+			if now.After(e.exp) {
+				delete(c.m, k)
+			}
+		}
+		for k := range c.m { // still full: drop an arbitrary entry
+			if len(c.m) < c.max {
+				break
+			}
+			delete(c.m, k)
+		}
+	}
+	c.m[id] = activeEntry{name: name, exp: time.Now().Add(c.ttl)}
+}
+
+// tokenFrom extracts a credential from the places clients send it, in order:
+// X-Reviewer-Token, X-Agent-Token, X-Auth-Token, Authorization: Bearer, and
+// finally the token query parameter (kept for clients that cannot set
+// headers; never logged).
+func tokenFrom(r *http.Request) string {
+	for _, h := range []string{"X-Reviewer-Token", "X-Agent-Token", "X-Auth-Token"} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			return v
+		}
+	}
+	if v := r.Header.Get("Authorization"); strings.HasPrefix(v, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(v, "Bearer "))
+	}
+	return r.URL.Query().Get("token")
+}

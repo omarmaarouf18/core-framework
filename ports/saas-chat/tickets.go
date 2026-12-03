@@ -1,0 +1,324 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/omarmaarouf18/weft/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/svcclient"
+)
+
+// Tickets serves the customer and reviewer ticket routes.
+type Tickets struct {
+	chat   *Chat
+	notify *svcclient.Client
+}
+
+var contextIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_\-.:]{1,64}$`)
+
+// listResponse is the shared shape of every ticket list.
+type listResponse struct {
+	Tickets []Ticket `json:"tickets"`
+	Total   int      `json:"total"`
+	Page    int      `json:"page"`
+	Limit   int      `json:"limit"`
+}
+
+func pageFrom(r *http.Request) Page {
+	q := r.URL.Query()
+	p, _ := strconv.ParseInt(q.Get("page"), 10, 64)
+	l, _ := strconv.ParseInt(q.Get("limit"), 10, 64)
+	return Page{Page: p, Limit: l}.normalize()
+}
+
+// user authenticates an end user's JWT (ticket routes are customer-only).
+func (t *Tickets) user(w http.ResponseWriter, r *http.Request) (Caller, bool) {
+	token := tokenFrom(r)
+	if token == "" {
+		writeErr(w, http.StatusUnauthorized, "missing token")
+		return Caller{}, false
+	}
+	if !looksLikeJWT(token) {
+		authFailure(w, r, errUnauthenticated)
+		return Caller{}, false
+	}
+	c, err := t.chat.identity.Resolve(r.Context(), token)
+	if err != nil {
+		authFailure(w, r, err)
+		return Caller{}, false
+	}
+	return c, true
+}
+
+// Create serves POST /chat/tickets {"context_id"}.
+func (t *Tickets) Create(w http.ResponseWriter, r *http.Request) {
+	caller, ok := t.user(w, r)
+	if !ok {
+		return
+	}
+	if hit, retry := limited(t.chat.limits.Tickets, "ticket_create:"+caller.ID); hit {
+		tooMany(w, retry)
+		return
+	}
+	var in struct {
+		ContextID string `json:"context_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	ctxID := strings.TrimSpace(in.ContextID)
+	if ctxID != "" && !contextIDPattern.MatchString(ctxID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "invalid_context_id", "code": "invalid_context_id",
+			"message": "context_id must be empty or a valid identifier format (up to 64 alphanumeric characters, dashes, and underscores)",
+		})
+		return
+	}
+	tk, err := t.chat.store.CreateTicket(r.Context(), caller.ID, ctxID)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "failed to create ticket", err)
+		return
+	}
+	t.chat.audit.Emit(r.Context(), "TICKET_CREATED", caller.ID, "", "created ticket "+tk.ID, httpx.GetIP(r))
+	writeJSON(w, http.StatusCreated, tk)
+}
+
+// Mine serves GET /chat/tickets/mine.
+func (t *Tickets) Mine(w http.ResponseWriter, r *http.Request) {
+	caller, ok := t.user(w, r)
+	if !ok {
+		return
+	}
+	if hit, retry := limited(t.chat.limits.Tickets, "tickets_mine:"+caller.ID); hit {
+		tooMany(w, retry)
+		return
+	}
+	p := pageFrom(r)
+	list, total, err := t.chat.store.CustomerTickets(r.Context(), caller.ID, p)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "failed to list customer tickets", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, listResponse{Tickets: list, Total: int(total), Page: int(p.Page), Limit: int(p.Limit)})
+}
+
+// reviewer authenticates the console's reviewer token (the internal token is
+// checked by middleware first).
+func (t *Tickets) reviewer(w http.ResponseWriter, r *http.Request) (Caller, bool) {
+	c, err := t.chat.identity.Reviewer(r.Context(), tokenFrom(r))
+	if errors.Is(err, errUnavailable) {
+		httpx.WriteSafeError(w, r, http.StatusServiceUnavailable, httpx.ErrCodeUnavailable, "Authentication service is temporarily unavailable. Please try again later.", nil)
+		return Caller{}, false
+	}
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusUnauthorized, httpx.ErrCodeUnauthorized, "unauthorized", nil)
+		return Caller{}, false
+	}
+	return c, true
+}
+
+// AdminList serves GET /chat/admin/tickets?status=&search=&page=&limit=.
+func (t *Tickets) AdminList(w http.ResponseWriter, r *http.Request) {
+	rev, ok := t.reviewer(w, r)
+	if !ok {
+		return
+	}
+	p := pageFrom(r)
+	status, search := strings.TrimSpace(r.URL.Query().Get("status")), strings.TrimSpace(r.URL.Query().Get("search"))
+	list, total, err := t.chat.store.ListTickets(r.Context(), status, search, p)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "failed to list tickets", err)
+		return
+	}
+	t.chat.audit.Emit(r.Context(), "ADMIN_TICKETS_LISTED", rev.ID, "", fmt.Sprintf("listed %d tickets (status=%s)", len(list), status), httpx.GetIP(r))
+	writeJSON(w, http.StatusOK, listResponse{Tickets: list, Total: int(total), Page: int(p.Page), Limit: int(p.Limit)})
+}
+
+func readTicketBody(r *http.Request, v any) error {
+	return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v)
+}
+
+// transitionError maps store outcomes to the old status codes.
+func transitionError(w http.ResponseWriter, r *http.Request, err error, conflictMsg string) {
+	switch {
+	case errors.Is(err, errNotFound):
+		httpx.WriteSafeError(w, r, http.StatusNotFound, "not_found", "ticket not found", nil)
+	case errors.Is(err, errNotPending), errors.Is(err, errAlreadyDone):
+		httpx.WriteSafeError(w, r, http.StatusConflict, httpx.ErrCodeConflict, conflictMsg, nil)
+	default:
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "internal server error", err)
+	}
+}
+
+// Accept serves POST /chat/admin/tickets/accept {"ticket_id"}.
+func (t *Tickets) Accept(w http.ResponseWriter, r *http.Request) {
+	rev, ok := t.reviewer(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		TicketID string `json:"ticket_id"`
+	}
+	_ = readTicketBody(r, &in)
+	if id := strings.TrimSpace(in.TicketID); id == "" {
+		writeErr(w, http.StatusBadRequest, "ticket_id is required")
+		return
+	}
+	tk, err := t.chat.store.AcceptTicket(r.Context(), strings.TrimSpace(in.TicketID), rev.ID)
+	if err != nil {
+		transitionError(w, r, err, "ticket is already assigned, resolved, or not in pending status")
+		return
+	}
+	t.systemMessage(r.Context(), tk.ID, "system", "A support agent has joined your ticket")
+	params := map[string]string{"ticket_id": tk.ID, "agent_name": rev.Name}
+	notified, notifyErr := t.notifyCustomer(r.Context(), tk, "ticket_assigned", "Support Agent Assigned",
+		fmt.Sprintf("%s has joined your ticket (%s)", rev.Name, tk.ID), params)
+	t.record(r, rev.ID, "ticket.accept", tk.ID, "", fmt.Sprintf("customer=%s notified=%t", tk.CustomerID, notified))
+	t.respond(w, "ticket accepted successfully", tk, notified, notifyErr)
+}
+
+// Resolve serves POST /chat/admin/tickets/resolve {"ticket_id","resolution_note"}.
+func (t *Tickets) Resolve(w http.ResponseWriter, r *http.Request) {
+	rev, ok := t.reviewer(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		TicketID       string `json:"ticket_id"`
+		ResolutionNote string `json:"resolution_note"`
+	}
+	if err := readTicketBody(r, &in); err != nil {
+		httpx.WriteSafeError(w, r, http.StatusBadRequest, httpx.ErrCodeInvalidJSON, "invalid request body", err)
+		return
+	}
+	id, note := strings.TrimSpace(in.TicketID), strings.TrimSpace(in.ResolutionNote)
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "ticket_id is required")
+		return
+	}
+	if n := utf8.RuneCountInString(note); n < 1 || n > 1000 {
+		writeErr(w, http.StatusBadRequest, "resolution_note is required (1-1000 characters)")
+		return
+	}
+	tk, err := t.chat.store.ResolveTicket(r.Context(), id, note, rev.ID)
+	if err != nil {
+		transitionError(w, r, err, "ticket is already resolved or concurrently modified")
+		return
+	}
+	t.systemMessage(r.Context(), tk.ID, "ticket_resolution", "Ticket resolved: "+note)
+	notified, notifyErr := t.notifyCustomer(r.Context(), tk, "ticket_resolved", "Support Ticket Resolved",
+		fmt.Sprintf("Your ticket (%s) has been resolved: %s", tk.ID, note), map[string]string{"ticket_id": tk.ID, "note": note})
+	t.record(r, rev.ID, "ticket.resolve", tk.ID, note, fmt.Sprintf("customer=%s notified=%t", tk.CustomerID, notified))
+	t.respond(w, "ticket resolved successfully", tk, notified, notifyErr)
+}
+
+func (t *Tickets) respond(w http.ResponseWriter, msg string, tk *Ticket, notified bool, notifyErr string) {
+	out := map[string]any{"message": msg, "ticket": tk, "customer_notified": notified}
+	if !notified && notifyErr != "" {
+		out["notify_error"] = notifyErr
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// systemMessage stores and fans out a staff message in the ticket channel.
+// A failure is logged: the ticket transition already happened.
+func (t *Tickets) systemMessage(ctx context.Context, ticketID, typ, content string) {
+	m := &Message{Channel: "ticket:" + ticketID, SenderID: "system:support", SenderUsername: "Support Team", Content: content, Type: typ}
+	if err := t.chat.store.SaveMessage(ctx, m); err != nil {
+		t.chat.log.Error("persist system message failed", slog.String("ticket_id", ticketID), slog.String("error", err.Error()))
+		return
+	}
+	t.chat.publish(ctx, m)
+}
+
+// notifyCustomer asks notification-service to push to the customer. The
+// returned error text is safe for the console: a status code at most.
+func (t *Tickets) notifyCustomer(ctx context.Context, tk *Ticket, typ, title, body string, params map[string]string) (bool, string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := t.notify.Post(ctx, "/notifications/send", map[string]any{
+		"type": typ, "global": true, "user_id": tk.CustomerID, "title": title, "body": body, "params": params,
+	}, nil)
+	if err == nil {
+		return true, ""
+	}
+	t.chat.log.Warn("customer notification failed", slog.String("ticket_id", tk.ID), slog.String("error", err.Error()))
+	if st := svcclient.StatusOf(err); st != 0 {
+		return false, fmt.Sprintf("notification-service returned status %d", st)
+	}
+	return false, "failed to notify customer"
+}
+
+// record writes the admin audit trail after a successful action. A failed
+// write is logged and reported as a security event but does not undo it.
+func (t *Tickets) record(r *http.Request, actor, action, target, reason, details string) {
+	rid := httpx.RequestIDFrom(r.Context())
+	if rid == "" {
+		rid = newID("")
+	}
+	rec := &AuditRecord{ID: newID(""), Source: "chat-service", ActorID: actor, Action: action, TargetType: "ticket",
+		TargetID: target, Reason: reason, Details: details, RequestID: rid, CreatedAt: time.Now().UTC()}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+	defer cancel()
+	if err := t.chat.store.AppendAudit(ctx, rec); err != nil {
+		t.chat.log.Error("admin audit write failed", slog.String("action", action), slog.String("error", err.Error()))
+		t.chat.audit.Emit(ctx, "ADMIN_AUDIT_WRITE_FAILED", actor, "", "action="+action+" target=ticket:"+target, httpx.GetIP(r))
+	}
+}
+
+// Overview serves GET /chat/internal/overview-stats.
+func (t *Tickets) Overview(w http.ResponseWriter, r *http.Request) {
+	open, assigned, err := t.chat.store.TicketCounts(r.Context())
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "failed to get ticket overview stats", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"open_tickets": open, "assigned_tickets": assigned})
+}
+
+// AuditList serves GET /chat/internal/admin-audit?actor_id=&action=&target_id=&from=&to=&limit=.
+func (t *Tickets) AuditList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := AuditFilter{ActorID: strings.TrimSpace(q.Get("actor_id")), Action: strings.TrimSpace(q.Get("action")), TargetID: strings.TrimSpace(q.Get("target_id"))}
+	bad := false
+	for key, dst := range map[string]**time.Time{"from": &f.From, "to": &f.To} {
+		if v := strings.TrimSpace(q.Get(key)); v != "" {
+			ts, err := time.Parse(time.RFC3339Nano, v)
+			if err != nil {
+				bad = true
+				continue
+			}
+			ts = ts.UTC()
+			*dst = &ts
+		}
+	}
+	limit := int64(100)
+	if v := q.Get("limit"); v != "" {
+		l, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || l < 1 || l > 1000 {
+			bad = true
+		}
+		limit = l
+	}
+	if bad {
+		writeErr(w, http.StatusBadRequest, "invalid filter: from/to must be RFC 3339, limit 1-1000")
+		return
+	}
+	recs, total, err := t.chat.store.ListAudit(r.Context(), f, limit)
+	if err != nil {
+		httpx.WriteSafeError(w, r, http.StatusInternalServerError, httpx.ErrCodeInternal, "failed to query admin audit records", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": recs, "total": total})
+}
