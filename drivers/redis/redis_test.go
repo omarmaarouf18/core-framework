@@ -128,7 +128,7 @@ func TestDriverProvidesEverythingAndReportsReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.Bus.(*weftredis.Bus); !ok || s.KV == nil || s.PubSub == nil || s.Limits == nil {
+	if _, ok := bus.Unwrap(s.Bus).(*weftredis.Bus); !ok || s.KV == nil || s.PubSub == nil || s.Limits == nil {
 		t.Fatalf("capabilities: bus %T kv %T pubsub %T limits %T", s.Bus, s.KV, s.PubSub, s.Limits)
 	}
 	if d.Client() == nil {

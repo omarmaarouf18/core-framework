@@ -199,6 +199,7 @@ func New(name string, opts ...Option) (*Service, error) {
 		s.Bus = bus.NewMemory()
 		logger.Warn("no driver provides the event bus: using the in-process bus (single instance, messages lost on restart)")
 	}
+	s.Bus = bus.Instrument(s.Bus, o.registry, name)
 	if cfg.Dev {
 		// Dev only: stand in for missing shared state so a service runs and
 		// tests with no infrastructure. Outside dev a missing capability
