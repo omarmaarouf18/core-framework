@@ -4,8 +4,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/config"
-	"github.com/omarmaarouf18/core-framework/kit/tlsx"
+	"github.com/omarmaarouf18/weft/kit/config"
+	"github.com/omarmaarouf18/weft/kit/tlsx"
 )
 
 // Config is the environment every service shares. Service-specific settings

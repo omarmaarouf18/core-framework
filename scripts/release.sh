@@ -22,7 +22,7 @@ if git rev-parse -q --verify origin/main >/dev/null; then
 	git merge-base --is-ancestor origin/main HEAD || { echo "BLOCKED: main is not an ancestor of dev (cannot fast-forward)"; exit 1; }
 fi
 
-git tag -a "$v" -m "core-framework $v"
+git tag -a "$v" -m "weft $v"
 git tag -a "kit/$v" -m "kit $v"
 CORE_RELEASE=1 git push origin "HEAD:refs/heads/main" "refs/tags/$v" "refs/tags/kit/$v"
-echo "RELEASED $v: main -> $(git rev-parse --short HEAD); go get github.com/omarmaarouf18/core-framework/kit@$v"
+echo "RELEASED $v: main -> $(git rev-parse --short HEAD); go get github.com/omarmaarouf18/weft/kit@$v"

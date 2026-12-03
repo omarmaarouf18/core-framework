@@ -1,4 +1,4 @@
-# core-framework — developer and release commands. See docs/WORKFLOW.md.
+# weft — developer and release commands. See docs/WORKFLOW.md.
 .PHONY: setup check ci commit push release test new-service up down tools worktree-new worktree-list worktree-remove
 
 INTEGRATION_BRANCH := dev
@@ -38,7 +38,7 @@ test:
 # make new-service NAME=billing
 new-service:
 	@[ -n "$(NAME)" ] || { echo "usage: make new-service NAME=<name>"; exit 1; }
-	@go run ./tools/corectl new service "$(NAME)"
+	@go run ./tools/weft new service "$(NAME)"
 
 up:
 	@[ -f deploy/.env ] || cp deploy/.env.example deploy/.env
@@ -50,7 +50,7 @@ down:
 tools:
 	@bash scripts/install-tools.sh
 
-# Agent worktrees: make worktree-new TASK=CF-12 SLUG=bus-metrics
+# Agent worktrees: make worktree-new TASK=WEFT-12 SLUG=bus-metrics
 worktree-new:
 	@[ -n "$(TASK)" ] && [ -n "$(SLUG)" ] || { echo "usage: make worktree-new TASK=<ID> SLUG=<slug>"; exit 1; }
 	@bash scripts/agent-worktree.sh new "$(TASK)" "$(SLUG)"

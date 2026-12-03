@@ -30,11 +30,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/auth"
-	"github.com/omarmaarouf18/core-framework/kit/httpx"
-	"github.com/omarmaarouf18/core-framework/kit/obs"
-	"github.com/omarmaarouf18/core-framework/kit/ratelimit"
-	"github.com/omarmaarouf18/core-framework/kit/service"
+	"github.com/omarmaarouf18/weft/kit/auth"
+	"github.com/omarmaarouf18/weft/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/obs"
+	"github.com/omarmaarouf18/weft/kit/ratelimit"
+	"github.com/omarmaarouf18/weft/kit/service"
 )
 
 func main() {

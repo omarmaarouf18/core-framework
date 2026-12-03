@@ -1,4 +1,4 @@
-module github.com/omarmaarouf18/core-framework/services
+module github.com/omarmaarouf18/weft/services
 
 go 1.26.0
 
@@ -7,7 +7,7 @@ toolchain go1.26.11
 require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
-	github.com/omarmaarouf18/core-framework/kit v0.0.0
+	github.com/omarmaarouf18/weft/kit v0.0.0
 	github.com/redis/go-redis/v9 v9.24.1
 	go.mongodb.org/mongo-driver/v2 v2.10.1
 )
@@ -41,4 +41,4 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-replace github.com/omarmaarouf18/core-framework/kit => ../kit
+replace github.com/omarmaarouf18/weft/kit => ../kit

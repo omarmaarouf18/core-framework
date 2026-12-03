@@ -14,15 +14,15 @@ Pushes from linked worktrees and `agent/*` branches are refused twice: the workt
 
 ## A task, start to finish
 
-1. Owner: `make worktree-new TASK=CF-12 SLUG=bus-metrics` (creates `../core-framework-wt/CF-12`).
+1. Owner: `make worktree-new TASK=WEFT-12 SLUG=bus-metrics` (creates `../weft-wt/WEFT-12`).
 2. Agent, in that worktree:
    - read `AI_CONTEXT.md`, then the docs the change touches;
    - change code and tests;
-   - `make check` → `make commit FILES="..." MSG="feat(CF-12): ..."` per logical change;
-   - write `docs/worklog/CF-12.md` (template in `docs/worklog/README.md`): what changed, decisions,
+   - `make check` → `make commit FILES="..." MSG="feat(WEFT-12): ..."` per logical change;
+   - write `docs/worklog/WEFT-12.md` (template in `docs/worklog/README.md`): what changed, decisions,
      questions, literal gate output.
-3. Owner: review, `git merge --no-ff agent/CF-12-bus-metrics` on `dev`, fold the worklog into
-   `CHANGELOG.md` / `AI_CONTEXT.md`, `make check`, `make push`, `make worktree-remove TASK=CF-12`.
+3. Owner: review, `git merge --no-ff agent/WEFT-12-bus-metrics` on `dev`, fold the worklog into
+   `CHANGELOG.md` / `AI_CONTEXT.md`, `make check`, `make push`, `make worktree-remove TASK=WEFT-12`.
 
 ## The gate and stamps
 
@@ -39,8 +39,8 @@ committed. There is no environment variable to bypass this, and `--no-verify` is
    changelog section present, `main` fast-forwardable. It tags `vX.Y.Z` and `kit/vX.Y.Z` and pushes.
 4. GitHub builds the images (`images.yml`) and the release (`release.yml`).
 
-Projects then use `go get github.com/omarmaarouf18/core-framework/kit@vX.Y.Z` and the images
-`ghcr.io/omarmaarouf18/core-<service>:X.Y.Z`.
+Projects then use `go get github.com/omarmaarouf18/weft/kit@vX.Y.Z` and the images
+`ghcr.io/omarmaarouf18/weft-<service>:X.Y.Z`.
 
 ## Reports
 

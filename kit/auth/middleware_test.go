@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 )
 
 func ok(w http.ResponseWriter, r *http.Request) {

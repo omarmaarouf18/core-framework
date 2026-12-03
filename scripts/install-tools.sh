@@ -4,7 +4,7 @@
 # govulncheck, gitleaks). Used by scripts/gate.sh and by CI, so both scan
 # with the same versions. Versions come only from tools/versions.env.
 #
-# Each tool is built once into ${XDG_CACHE_HOME:-~/.cache}/core-framework-tools/
+# Each tool is built once into ${XDG_CACHE_HOME:-~/.cache}/weft-tools/
 # <name>-<version>/ and reused offline afterwards. A failed install is fatal:
 # there is no fallback to @latest and no "skip the scan" path.
 #
@@ -19,7 +19,7 @@ for var in GO_VERSION GOSEC_VERSION GOSEC_XTOOLS_VERSION GOVULNCHECK_VERSION GIT
 	[ -n "${!var:-}" ] || { echo "ERROR: $var is not set in tools/versions.env" >&2; exit 1; }
 done
 
-CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/core-framework-tools"
+CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/weft-tools"
 mkdir -p "$CACHE_ROOT"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT

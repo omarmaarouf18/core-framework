@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/httpx"
 )
 
 func TestHeadersRetriesAndErrors(t *testing.T) {

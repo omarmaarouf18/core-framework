@@ -4,7 +4,7 @@
 # stages through the same scripts.
 #
 # Stages: versions, gofmt, go.mod tidiness, build + vet, tests (-race),
-# corectl smoke, gosec, govulncheck, gitleaks, actionlint and compose
+# weft smoke, gosec, govulncheck, gitleaks, actionlint and compose
 # validation (when those tools are installed locally; CI always has them).
 #
 # A pass records a stamp for the exact tree checked (scripts/gate-stamp.sh);
@@ -79,7 +79,7 @@ tests() {
 
 # The generator must keep producing a service that compiles and passes its
 # own tests. It runs in a throwaway copy of the repository.
-corectl_smoke() {
+weft_smoke() {
 	local tmp rc=0
 	tmp="$(mktemp -d)"
 	if git rev-parse --git-dir >/dev/null 2>&1; then
@@ -87,7 +87,7 @@ corectl_smoke() {
 	else
 		cp -r "$ROOT"/. "$tmp"/
 	fi
-	(cd "$tmp" && go run ./tools/corectl new service gate-smoke >/dev/null &&
+	(cd "$tmp" && go run ./tools/weft new service gate-smoke >/dev/null &&
 		! gofmt -l services/gate-smoke | grep . && go vet ./services/gate-smoke/ && go test -count=1 ./services/gate-smoke/) || rc=$?
 	rm -rf "$tmp"
 	return "$rc"
@@ -143,7 +143,7 @@ stage gofmt gofmt_check
 stage tidy tidy_check
 stage build-vet build_vet
 stage test tests
-stage corectl-smoke corectl_smoke
+stage weft-smoke weft_smoke
 stage tools load_tools
 if [ -n "${GOSEC_BIN:-}" ]; then
 	stage gosec gosec_all

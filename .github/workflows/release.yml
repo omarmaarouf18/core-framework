@@ -30,4 +30,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --title "core-framework $TAG" --notes-file notes.md --verify-tag
+        run: gh release create "$TAG" --title "weft $TAG" --notes-file notes.md --verify-tag

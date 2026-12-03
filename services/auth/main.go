@@ -33,10 +33,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/auth"
-	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
-	"github.com/omarmaarouf18/core-framework/kit/ratelimit"
-	"github.com/omarmaarouf18/core-framework/kit/service"
+	"github.com/omarmaarouf18/weft/kit/auth"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/ratelimit"
+	"github.com/omarmaarouf18/weft/kit/service"
 )
 
 func main() {

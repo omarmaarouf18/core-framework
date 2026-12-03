@@ -12,12 +12,12 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/omarmaarouf18/core-framework/kit/bus"
-	"github.com/omarmaarouf18/core-framework/kit/httpx"
-	"github.com/omarmaarouf18/core-framework/kit/obs"
+	"github.com/omarmaarouf18/weft/kit/bus"
+	"github.com/omarmaarouf18/weft/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/obs"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
-	"github.com/omarmaarouf18/core-framework/kit/grpcx"
+	"github.com/omarmaarouf18/weft/kit/grpcx"
 )
 
 // local turns a wildcard listen address into a loopback one.

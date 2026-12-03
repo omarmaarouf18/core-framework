@@ -26,4 +26,4 @@ First release, extracted from saas-core and elmetr-academy.
 - `gateway`, `auth`, `notification`: see README.
 
 ### tooling
-- `corectl new service`, the gate, hooks, CI, images, releases.
+- `weft new service`, the gate, hooks, CI, images, releases.

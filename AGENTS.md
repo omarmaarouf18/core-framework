@@ -6,15 +6,15 @@
 
 ## 1. What this project is
 
-**core-framework** is Omar's personal Go framework for microservices, extracted from `saas-core` and
+**weft** is Omar's personal Go framework for microservices, extracted from `saas-core` and
 `elmetr-academy` so that every project shares one tested core instead of copies that drift apart.
 
 - `kit/` — the library (one Go module): service bootstrap, config, JWT, auth middleware, event bus,
   service client, gRPC, WebSockets, observability, rate limiting, resilience, TLS policy, storage.
 - `services/` — ready services run as they are: `gateway`, `auth`, `notification` (one Go module).
 - `examples/orders` — a complete example service.
-- `tools/corectl` — the generator (`make new-service NAME=x`).
-- Owner: Omar. Repository `omarmaarouf18/core-framework`.
+- `tools/weft` — the generator (`make new-service NAME=x`).
+- Owner: Omar. Repository `omarmaarouf18/weft`.
 
 ## 2. Read before you code
 
@@ -67,7 +67,7 @@ If a doc and the code disagree, **stop and ask** rather than guessing which one 
 kit/            library module (see README package table)
 services/       gateway, auth, notification (one module, package main each)
 examples/       orders: complete reference service
-tools/corectl/  generator + templates
+tools/weft/  generator + templates
 deploy/         docker-compose for the local stack, .env.example
 scripts/        gate, stamps, commit, release, tool install, smoke test
 tools/versions.env   pinned Go and gate tool versions
@@ -91,7 +91,7 @@ docs/           ARCHITECTURE, SECURITY, WORKFLOW, CI_CD_AND_HOOKS, OPERATIONS, a
 - **Work only on your branch** `agent/<TASK-ID>-<slug>` in your worktree (`make worktree-new`). Never
   push, merge, rebase, force-push, or use `--no-verify`. The owner merges into `dev` and pushes.
 - **Do not edit** `AI_CONTEXT.md` or `CHANGELOG.md` on an agent branch; write `docs/worklog/<TASK-ID>.md`.
-- **Commits:** Conventional Commits with the task ID as scope: `feat(CF-12): bus metrics`. One logical
+- **Commits:** Conventional Commits with the task ID as scope: `feat(WEFT-12): bus metrics`. One logical
   change per commit.
 - **Stop and ask when** a decision is not covered by the task or an ADR, a change would weaken a rule in
   section 3, a gate fails and you cannot fix it in scope, or you want to change an exported kit API.

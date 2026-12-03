@@ -12,7 +12,7 @@ func TestNewService(t *testing.T) {
 	root := t.TempDir()
 	_ = os.WriteFile(filepath.Join(root, "go.work"), []byte("go 1.26.0\n"), 0o644)
 	_ = os.MkdirAll(filepath.Join(root, "deploy"), 0o755)
-	compose := "services:\n  gateway:\n    environment:\n      ROUTES: /auth/=http://auth:8080\n\n  # corectl:services\n\nvolumes:\n"
+	compose := "services:\n  gateway:\n    environment:\n      ROUTES: /auth/=http://auth:8080\n\n  # weft:services\n\nvolumes:\n"
 	_ = os.WriteFile(filepath.Join(root, "deploy", "docker-compose.yml"), []byte(compose), 0o644)
 
 	var out bytes.Buffer
@@ -24,7 +24,7 @@ func TestNewService(t *testing.T) {
 		t.Fatalf("main.go:\n%s", main)
 	}
 	c, _ := os.ReadFile(filepath.Join(root, "deploy", "docker-compose.yml"))
-	if !strings.Contains(string(c), "  billing-api:\n") || !strings.Contains(string(c), "/billing-api/=http://billing-api:8080") || !strings.Contains(string(c), "# corectl:services") {
+	if !strings.Contains(string(c), "  billing-api:\n") || !strings.Contains(string(c), "/billing-api/=http://billing-api:8080") || !strings.Contains(string(c), "# weft:services") {
 		t.Fatalf("compose:\n%s", c)
 	}
 	if err := run([]string{"new", "service", "billing-api"}, root, &out); err == nil {

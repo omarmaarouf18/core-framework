@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/redact"
+	"github.com/omarmaarouf18/weft/kit/redact"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"

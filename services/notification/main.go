@@ -26,12 +26,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/omarmaarouf18/core-framework/kit/auth"
-	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
-	"github.com/omarmaarouf18/core-framework/kit/bus"
-	"github.com/omarmaarouf18/core-framework/kit/httpx"
-	"github.com/omarmaarouf18/core-framework/kit/service"
-	"github.com/omarmaarouf18/core-framework/kit/ws"
+	"github.com/omarmaarouf18/weft/kit/auth"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/bus"
+	"github.com/omarmaarouf18/weft/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/service"
+	"github.com/omarmaarouf18/weft/kit/ws"
 )
 
 func main() {

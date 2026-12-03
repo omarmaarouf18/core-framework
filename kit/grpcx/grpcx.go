@@ -21,8 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/httpx"
-	"github.com/omarmaarouf18/core-framework/kit/obs"
+	"github.com/omarmaarouf18/weft/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/obs"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -41,7 +41,7 @@ import (
 const (
 	mdInternalToken = "x-internal-token"
 	mdRequestID     = "x-request-id"
-	tracerName      = "github.com/omarmaarouf18/core-framework/kit/grpcx"
+	tracerName      = "github.com/omarmaarouf18/weft/kit/grpcx"
 )
 
 // ServerOptions configures NewServer.

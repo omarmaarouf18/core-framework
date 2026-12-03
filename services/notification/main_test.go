@@ -12,9 +12,9 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gorilla/websocket"
-	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
-	"github.com/omarmaarouf18/core-framework/kit/obs"
-	"github.com/omarmaarouf18/core-framework/kit/service"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/obs"
+	"github.com/omarmaarouf18/weft/kit/service"
 )
 
 const secret = "0123456789abcdef0123456789abcdef"

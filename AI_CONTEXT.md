@@ -1,4 +1,4 @@
-# AI Context: core-framework
+# AI Context: weft
 
 Current state for an agent starting work today. Keep it short; history goes to CHANGELOG.md.
 
@@ -7,7 +7,7 @@ Current state for an agent starting work today. Keep it short; history goes to C
 - **kit v0.1.0 candidate.** All packages in the README table exist and pass `go test -race`.
 - **Ready services:** gateway, auth (email + SMS one-time codes, refresh rotation with reuse detection,
   per-address lockout), notification (inbox, live WebSocket push, bus input).
-- **Generator:** `corectl new service` produces a service with routes, Mongo store, events and a
+- **Generator:** `weft new service` produces a service with routes, Mongo store, events and a
   passing test, and wires it into compose and the gateway.
 - **Repo plumbing:** gate (`make check`), stamps, `make commit`, hooks, CI (gate + stack smoke test),
   images to GHCR, tag-driven releases, dependabot.
@@ -17,7 +17,7 @@ Current state for an agent starting work today. Keep it short; history goes to C
 | Gap | Why | Next step |
 |---|---|---|
 | No OTLP trace exporter | modules were not available offline when the kit was written | add `kit/obs/otlp` as its own module |
-| No protobuf codegen in corectl | needs protoc/buf | add `corectl new proto` with buf |
+| No protobuf codegen in weft | needs protoc/buf | add `weft new proto` with buf |
 | Flutter core package | deferred by the owner | extract auth/api client/theme from saas-core and elmetr frontends |
 | Distroless base image not pinned by digest | dependabot will propose digests | accept the first docker PR |
 | Stack smoke test not run locally | Docker not available on the build machine | first CI run on GitHub |

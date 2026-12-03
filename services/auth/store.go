@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"

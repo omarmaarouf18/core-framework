@@ -12,8 +12,8 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/obs"
-	"github.com/omarmaarouf18/core-framework/kit/service"
+	"github.com/omarmaarouf18/weft/kit/obs"
+	"github.com/omarmaarouf18/weft/kit/service"
 )
 
 // Sender delivers a one-time code.

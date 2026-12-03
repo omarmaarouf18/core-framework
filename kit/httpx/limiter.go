@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/ratelimit"
+	"github.com/omarmaarouf18/weft/kit/ratelimit"
 )
 
 type RateLimiter struct {

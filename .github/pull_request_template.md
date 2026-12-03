@@ -1,6 +1,6 @@
 ## What and why
 
-<!-- One paragraph. Link the task ID (CF-NN) or issue. -->
+<!-- One paragraph. Link the task ID (WEFT-NN) or issue. -->
 
 ## Checks
 

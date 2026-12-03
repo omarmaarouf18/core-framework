@@ -52,7 +52,7 @@ services:
     environment:
       <<: *env
       API_PREFIX: /api/v1
-      # corectl adds new services here
+      # weft adds new services here
       ROUTES: /auth/=http://auth:8080,/notifications/=http://notification:8080,/orders/=http://orders:8080
       CORS_ORIGINS: http://localhost:3000
 
@@ -72,7 +72,7 @@ services:
     <<: *service
     build: { context: .., args: { PKG: examples/orders } }
 
-  # corectl:services
+  # weft:services
 
 volumes:
   mongo_data:

@@ -1,6 +1,6 @@
-// Command corectl scaffolds code for core-framework.
+// Command weft is the weft command line: it scaffolds new services.
 //
-//	corectl new service <name>    create services/<name> and wire it into compose and the gateway
+//	weft new service <name>    create services/<name> and wire it into compose and the gateway
 //
 // Run it from the repository root (the directory with go.work).
 package main
@@ -29,7 +29,7 @@ var reserved = map[string]bool{"gateway": true, "auth": true, "notification": tr
 
 func main() {
 	if err := run(os.Args[1:], ".", os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "corectl:", err)
+		fmt.Fprintln(os.Stderr, "weft:", err)
 		os.Exit(1)
 	}
 }
@@ -38,7 +38,7 @@ func run(args []string, root string, out io.Writer) error {
 	if len(args) == 3 && args[0] == "new" && args[1] == "service" {
 		return newService(root, args[2], out)
 	}
-	return errors.New("usage: corectl new service <name>")
+	return errors.New("usage: weft new service <name>")
 }
 
 // Data feeds the templates.
@@ -66,13 +66,13 @@ func newService(root, name string, out io.Writer) error {
 	}
 	defer repo.Close()
 	if _, err := repo.Stat("go.work"); err != nil {
-		return errors.New("run corectl from the repository root (go.work not found)")
+		return errors.New("run weft from the repository root (go.work not found)")
 	}
 	rel := filepath.Join("services", name)
 	if _, err := repo.Stat(rel); err == nil {
 		return fmt.Errorf("%s already exists", rel)
 	}
-	d := Data{Name: name, Ident: ident(name, false), Title: ident(name, true), Topic: name + ".events", Module: "github.com/omarmaarouf18/core-framework/services"}
+	d := Data{Name: name, Ident: ident(name, false), Title: ident(name, true), Topic: name + ".events", Module: "github.com/omarmaarouf18/weft/services"}
 
 	files := map[string]string{"main.go": "main.go.tmpl", "main_test.go": "main_test.go.tmpl"}
 	rendered := map[string][]byte{}
@@ -111,7 +111,7 @@ func newService(root, name string, out io.Writer) error {
 	return nil
 }
 
-// wireCompose inserts the service block at the "# corectl:services" marker
+// wireCompose inserts the service block at the "# weft:services" marker
 // and appends a gateway route.
 func wireCompose(repo *os.Root, path string, d Data) error {
 	b, err := repo.ReadFile(path)
@@ -119,9 +119,9 @@ func wireCompose(repo *os.Root, path string, d Data) error {
 		return err
 	}
 	s := string(b)
-	const marker = "  # corectl:services"
+	const marker = "  # weft:services"
 	if !strings.Contains(s, marker) {
-		return errors.New("marker '# corectl:services' not found")
+		return errors.New("marker '# weft:services' not found")
 	}
 	if strings.Contains(s, "\n  "+d.Name+":\n") {
 		return errors.New("service already in compose")

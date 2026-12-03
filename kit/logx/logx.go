@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/omarmaarouf18/core-framework/kit/redact"
+	"github.com/omarmaarouf18/weft/kit/redact"
 )
 
 // Options configures New.

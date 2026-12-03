@@ -4,7 +4,7 @@ One file per agent task: `docs/worklog/<TASK-ID>.md`. Agents write here instead 
 `AI_CONTEXT.md` or `CHANGELOG.md`; the owner folds it in at merge time.
 
 ```markdown
-# CF-12: <title>
+# WEFT-12: <title>
 
 ## Changed
 - <file or package>: <what and why>

@@ -8,7 +8,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/redisx"
+	"github.com/omarmaarouf18/weft/kit/redisx"
 	"github.com/redis/go-redis/v9"
 )
 

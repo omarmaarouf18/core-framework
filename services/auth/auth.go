@@ -18,11 +18,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/auth"
-	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
-	"github.com/omarmaarouf18/core-framework/kit/httpx"
-	"github.com/omarmaarouf18/core-framework/kit/ratelimit"
-	"github.com/omarmaarouf18/core-framework/kit/service"
+	"github.com/omarmaarouf18/weft/kit/auth"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/ratelimit"
+	"github.com/omarmaarouf18/weft/kit/service"
 )
 
 // Channels a code can be sent through.
@@ -85,7 +85,7 @@ func normalize(channel, dest string) (string, error) {
 
 func deriveKey(secret, purpose string) []byte {
 	m := hmac.New(sha256.New, []byte(secret))
-	m.Write([]byte("core-framework/auth/" + purpose))
+	m.Write([]byte("weft/auth/" + purpose))
 	return m.Sum(nil)
 }
 

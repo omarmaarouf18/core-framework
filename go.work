@@ -6,5 +6,5 @@ use (
 	./examples/orders
 	./kit
 	./services
-	./tools/corectl
+	./tools/weft
 )

@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/omarmaarouf18/core-framework/kit/auth/jwt"
-	"github.com/omarmaarouf18/core-framework/kit/httpx"
+	"github.com/omarmaarouf18/weft/kit/auth/jwt"
+	"github.com/omarmaarouf18/weft/kit/httpx"
 )
 
 // Header names used between the gateway and services.

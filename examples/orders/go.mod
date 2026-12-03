@@ -1,11 +1,11 @@
-module github.com/omarmaarouf18/core-framework/examples/orders
+module github.com/omarmaarouf18/weft/examples/orders
 
 go 1.26.0
 
 toolchain go1.26.11
 
 require (
-	github.com/omarmaarouf18/core-framework/kit v0.0.0
+	github.com/omarmaarouf18/weft/kit v0.0.0
 	go.mongodb.org/mongo-driver/v2 v2.10.1
 )
 
@@ -38,4 +38,4 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-replace github.com/omarmaarouf18/core-framework/kit => ../../kit
+replace github.com/omarmaarouf18/weft/kit => ../../kit

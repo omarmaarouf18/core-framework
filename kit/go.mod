@@ -1,4 +1,4 @@
-module github.com/omarmaarouf18/core-framework/kit
+module github.com/omarmaarouf18/weft/kit
 
 go 1.26.0
 

@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/omarmaarouf18/core-framework/kit/ratelimit"
+	"github.com/omarmaarouf18/weft/kit/ratelimit"
 	"github.com/redis/go-redis/v9"
 )
 

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/omarmaarouf18/core-framework/kit/secrets"
+	"github.com/omarmaarouf18/weft/kit/secrets"
 )
 
 // Env reads typed values and collects errors.

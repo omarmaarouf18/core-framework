@@ -1,4 +1,7 @@
-# core-framework
+# weft
+
+> In weaving, the weft is the thread that runs across and binds the lengthwise threads into one
+> cloth. This framework does that for services.
 
 A small, personal framework for building Go microservices, extracted from
 `saas-core` and `elmetr-academy` and cleaned up so that every project shares
@@ -10,7 +13,7 @@ It has three layers:
 |---|---|---|
 | **kit** | A Go library of building blocks (JWT, rate limiting, event bus, gRPC, websockets, observability, ...) | `import` the packages you need |
 | **services** | Ready services that run as they are (gateway, auth, notification) | Add them to your compose file and configure them with env vars |
-| **corectl** | A generator for new services | `go run ./tools/corectl new service <name>` |
+| **weft CLI** | A generator for new services | `go run ./tools/weft new service <name>` |
 
 ## A service in a few lines
 
@@ -81,7 +84,7 @@ curl localhost:8080/api/v1/auth/me -H "Authorization: Bearer <access_token>"
 ## A new service
 
 ```sh
-go run ./tools/corectl new service billing
+go run ./tools/weft new service billing
 ```
 
 This creates `services/billing` (routes, MongoDB store, events, a passing

@@ -13,7 +13,7 @@ tree has no stamp); on GitHub it runs in `.github/workflows/ci.yml`. Both read t
 | tidy | `go mod tidy -diff` per module | go.mod/go.sum out of date (offline locally: warning; CI always blocks) |
 | build-vet | `go build`, `go vet` | any error |
 | test | `go test -race -count=1` | any failure or data race |
-| corectl-smoke | generate a service in a temp copy, vet and test it | generator output that does not build or pass |
+| weft-smoke | generate a service in a temp copy, vet and test it | generator output that does not build or pass |
 | gosec | per module | any finding (justified exceptions use `#nosec <rule> -- reason`) |
 | govulncheck | `scripts/govulncheck-module.sh` | any vulnerability reachable from this repo's code, stdlib included (database unreachable locally: warning; CI always blocks) |
 | gitleaks | `scripts/gitleaks-scan.sh` | any secret (values are always redacted) |
@@ -28,7 +28,7 @@ every container health check (`/app -healthcheck`), and runs `scripts/smoke.sh` 
 | File | Trigger | What |
 |---|---|---|
 | `ci.yml` | push to dev/main, pull requests | gate, pushed-range secret scan, stack smoke test |
-| `images.yml` | push to main, `v*` tags | build and push `ghcr.io/<owner>/core-<service>` with provenance |
+| `images.yml` | push to main, `v*` tags | build and push `ghcr.io/<owner>/weft-<service>` with provenance |
 | `release.yml` | `v*` tags | GitHub release with that version's CHANGELOG section |
 | `dependabot.yml` | weekly | Go modules, Actions and base images, grouped, targeting `dev` |
 

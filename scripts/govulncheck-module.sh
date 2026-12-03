@@ -5,14 +5,14 @@
 #   GOVULNCHECK_BIN=<path> scripts/govulncheck-module.sh <module dir>
 #
 # Only findings reachable from this repository's code count (the call trace
-# contains a github.com/omarmaarouf18/core-framework/ package). Any such
+# contains a github.com/omarmaarouf18/weft/ package). Any such
 # finding blocks, standard library included: bump GO_VERSION to the patched
 # release. Tool errors (vuln DB unreachable, load failures) also block.
 set -uo pipefail
 
 mod="${1:?usage: GOVULNCHECK_BIN=<path> scripts/govulncheck-module.sh <module dir>}"
 : "${GOVULNCHECK_BIN:?GOVULNCHECK_BIN must be set}"
-PREFIX="github.com/omarmaarouf18/core-framework/"
+PREFIX="github.com/omarmaarouf18/weft/"
 err="$(mktemp)"
 trap 'rm -f "$err"' EXIT
 

@@ -1,7 +1,7 @@
 # .gitleaks.toml — secret-scan rules, read by scripts/gitleaks-scan.sh (local
 # gate and CI). gitleaks is pinned in tools/versions.env.
 
-title = "core-framework gitleaks config"
+title = "weft gitleaks config"
 
 [extend]
 useDefault = true
