@@ -83,6 +83,21 @@ KEEP_UP=1 bash ports/saas-chat/staging/run.sh weft  # leave the stack up to poke
 ```
 
 Results, the raw `go test -json` output and the chat-service logs land in `./staging-results/`.
+
+Trying it by hand from the app on Genymotion and the reviewer console:
+
+```sh
+KEEP_UP=1 bash ports/saas-chat/staging/run.sh weft
+adb reverse tcp:8088 tcp:8088      # Caddy listens on 127.0.0.1 only
+cd ~/Projects/saas-core/core/frontend
+flutter run --flavor customer --dart-define=APP_CLIENT=customer \
+  --dart-define=API_BASE_URL=http://localhost:8088/api/v1
+# reviewer console: http://localhost:8091
+```
+
+The overlay sets `ALLOWED_ORIGIN` to the local clients' origins (`WEFT_CHAT_ORIGINS` overrides it),
+because the kit matches origins exactly and staging's `*` would refuse the app's
+`Origin: http://localhost:3000`.
 The overlay keeps the database (`MONGO_DATABASE` = the old `MONGO_INITDB_DATABASE`) and uses a
 new attachments volume.
 
