@@ -24,8 +24,10 @@
 
 - An out-of-range limit falls back to `defLimit`, not to `maxLimit`, as the
   task requires: existing clients rely on that behaviour.
-- The page number is capped at 2^31 so a hostile query string cannot put an
-  absurd page number into stores and logs.
+- The page number is capped at `math.MaxInt32` so a hostile query string
+  cannot put an absurd page number into stores and logs. `math.MaxInt32`
+  rather than `1 << 31`: the latter is an untyped constant that overflows
+  `int` on 32-bit platforms (`GOARCH=386 go vet` failed on it).
 - `Offset()` guards the multiplication itself (`skipped > maxInt/Limit`) and
   clamps to `maxInt` instead of wrapping, so a hand-built `Page` cannot
   produce a negative offset either. Capping the page alone would not be
@@ -81,6 +83,19 @@ GATE PASSED
 ok  	github.com/omarmaarouf18/weft/kit/httpx	1.010s
 ```
 
+Cross-architecture checks (in `kit/`, after the 32-bit fix):
+
+```
+$ GOARCH=386 go build ./... && echo "386 BUILD OK"
+386 BUILD OK
+$ GOARCH=386 go vet ./... && echo "386 VET OK (whole kit)"
+386 VET OK (whole kit)
+$ GOARCH=arm go vet ./httpx/... && echo "ARM VET OK"
+ARM VET OK
+$ GOARCH=386 go test ./httpx/...
+ok  	github.com/omarmaarouf18/weft/kit/httpx	0.003s
+```
+
 ## Not verified
 
 - The compose stage ran `docker compose config` only; no stack was started
@@ -88,3 +103,5 @@ ok  	github.com/omarmaarouf18/weft/kit/httpx	1.010s
   available on this build machine.
 - The helpers are not wired into any service yet: the task scope is
   `kit/httpx` only, so no endpoint was migrated to them.
+- Only `386` and `arm` were checked as 32-bit targets; other 32-bit
+  architectures were not built.

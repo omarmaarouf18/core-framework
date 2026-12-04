@@ -9,8 +9,9 @@ import (
 // maxPage is the highest page number PageFrom accepts. It keeps the page
 // number itself in a sane range for every platform, so a hostile or buggy
 // client cannot ask for page 9e13 and have stores and logs filled with
-// absurd offsets.
-const maxPage = 1 << 31
+// absurd offsets. It is math.MaxInt32 rather than a larger value so that it
+// fits in an int on 32-bit platforms too.
+const maxPage = math.MaxInt32
 
 // maxInt is the largest value an int can hold on this platform, used to
 // bound the limit before it is compared with the caller's maximum.

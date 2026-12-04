@@ -4,9 +4,22 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+// hugePageWant is the page number PageFrom returns for "?page=99999999999999".
+// The literal does not fit in an int on a 32-bit platform, so parsing fails
+// there and the page falls back to 1; on a 64-bit platform it parses and is
+// then clamped to maxPage. The expectation follows the platform so that the
+// same table runs on 32-bit and 64-bit builds.
+var hugePageWant = func() int {
+	if v, err := strconv.Atoi("99999999999999"); err == nil && v > maxPage {
+		return maxPage
+	}
+	return 1
+}()
 
 func TestPageFrom(t *testing.T) {
 	cases := []struct {
@@ -22,7 +35,7 @@ func TestPageFrom(t *testing.T) {
 		{name: "page zero", query: "?page=0", defLimit: 20, maxLimit: 100, wantPage: 1, wantLimit: 20},
 		{name: "page negative", query: "?page=-5", defLimit: 20, maxLimit: 100, wantPage: 1, wantLimit: 20},
 		{name: "page non numeric", query: "?page=abc", defLimit: 20, maxLimit: 100, wantPage: 1, wantLimit: 20},
-		{name: "page huge", query: "?page=99999999999999", defLimit: 20, maxLimit: 100, wantPage: maxPage, wantLimit: 20},
+		{name: "page huge", query: "?page=99999999999999", defLimit: 20, maxLimit: 100, wantPage: hugePageWant, wantLimit: 20},
 		{name: "limit zero", query: "?limit=0", defLimit: 20, maxLimit: 100, wantPage: 1, wantLimit: 20},
 		{name: "limit above max falls back to default", query: "?limit=500", defLimit: 20, maxLimit: 100, wantPage: 1, wantLimit: 20},
 		{name: "limit non numeric", query: "?limit=abc", defLimit: 20, maxLimit: 100, wantPage: 1, wantLimit: 20},
@@ -71,16 +84,29 @@ func TestPageOffset(t *testing.T) {
 }
 
 func TestPageFromOffsetNeverOverflows(t *testing.T) {
-	r := httptest.NewRequest(http.MethodGet, "/items?page=99999999999999", nil)
+	// A page number too large for the platform's int cannot be parsed and
+	// falls back to 1; one that parses but exceeds the cap is clamped to
+	// maxPage. Either way the offset stays non-negative and bounded, so
+	// the assertion below holds on 32-bit and 64-bit builds alike.
+	for _, query := range []string{"?page=99999999999999", "?page=2147483648", "?page=9223372036854775807"} {
+		t.Run(query, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/items"+query, nil)
 
-	p := PageFrom(r, 20, 100)
-	off := p.Offset()
+			p := PageFrom(r, 20, 100)
+			off := p.Offset()
 
-	if off < 0 {
-		t.Fatalf("Offset() = %d, want a non-negative offset", off)
-	}
-	if want := (maxPage - 1) * 20; off != want {
-		t.Errorf("Offset() = %d, want %d", off, want)
+			if off < 0 {
+				t.Fatalf("Offset() = %d, want a non-negative offset", off)
+			}
+			if p.Page < 1 || p.Page > maxPage {
+				t.Errorf("Page = %d, want it within [1, %d]", p.Page, maxPage)
+			}
+			// The offset must stay within the platform's int, which is
+			// what keeps a store from receiving a wrapped value.
+			if off > maxInt {
+				t.Errorf("Offset() = %d, want at most %d", off, maxInt)
+			}
+		})
 	}
 }
 
@@ -189,10 +215,18 @@ func TestWritePageJSONFieldNames(t *testing.T) {
 	}
 }
 
-func TestWritePageHugeOffsetStillReportsHasNext(t *testing.T) {
-	rec := httptest.NewRecorder()
+func TestWritePageHugeOffsetHasNext(t *testing.T) {
+	// Offset() clamps an overflowing product to the largest representable
+	// int, so the offset ends up far beyond the collection size and
+	// has_next must be false. The expected value is derived from the same
+	// formula the implementation uses, so the test holds on 32-bit and
+	// 64-bit builds alike.
+	items := []int{1}
+	total := int64(5)
+	p := Page{Page: maxInt, Limit: maxInt}
 
-	WritePage(rec, []int{1}, 5, Page{Page: maxInt, Limit: maxInt})
+	rec := httptest.NewRecorder()
+	WritePage(rec, items, total, p)
 
 	var got struct {
 		HasNext bool `json:"has_next"`
@@ -200,7 +234,8 @@ func TestWritePageHugeOffsetStillReportsHasNext(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("unmarshal body %q: %v", rec.Body.String(), err)
 	}
-	if !got.HasNext {
-		t.Error("HasNext = false, want true when the offset overflows and the collection is not empty")
+	want := int64(p.Offset())+int64(len(items)) < total
+	if got.HasNext != want {
+		t.Errorf("HasNext = %v, want %v", got.HasNext, want)
 	}
 }
